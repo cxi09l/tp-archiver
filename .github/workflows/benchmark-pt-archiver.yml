@@ -11,11 +11,9 @@ on:
       repetitions:
         description: Runs of each strategy
         default: "3"
-  push:
-    branches: [bench/scan-strategies]
-    paths:
-      - internal/source/mysql/compare_test.go
-      - .github/workflows/benchmark-pt-archiver.yml
+      strategies:
+        description: Run only the strategies matching this regular expression
+        default: ""
 
 permissions:
   contents: read
@@ -62,8 +60,9 @@ jobs:
         run: go test ./internal/source/mysql -run TestComparePtArchiver -v -timeout 170m
         env:
           TP_BENCH_CONTAINER: tools
-          TP_BENCH_ROWS: ${{ inputs.rows || '200000' }}
-          TP_BENCH_REPS: ${{ inputs.repetitions || '1' }}
+          TP_BENCH_ROWS: ${{ inputs.rows }}
+          TP_BENCH_REPS: ${{ inputs.repetitions }}
+          TP_BENCH_STRATEGIES: ${{ inputs.strategies }}
       - name: Show results
         if: always()
         run: cat bench-out/report.md >> "$GITHUB_STEP_SUMMARY"

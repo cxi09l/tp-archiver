@@ -14,9 +14,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -35,27 +37,42 @@ type compareStrategy struct {
 	// PT holds pt-archiver options. It is nil for tp-archiver.
 	PT []string
 	// ByDate walks the index on the date column instead of the primary key.
-	ByDate  bool
-	Format  string // tp-archiver, archive only
-	Workers int    // tp-archiver
+	ByDate bool
+	Format string // tp-archiver, archive only
+	// Workers is tp-archiver's setting. pt-archiver has no such option, so
+	// for it this is a number of processes, each with its own date range.
+	Workers int
 }
+
+// The manual says that --bulk-delete implies --commit-each. Without the
+// latter, 3.7.2 still commits after every row, so it is always given here.
+var (
+	ptRows     = []string{"--limit", "1000", "--commit-each"}
+	ptBulk     = append(slices.Clone(ptRows), "--bulk-delete")
+	ptBulkKeys = append(slices.Clone(ptBulk), "--primary-key-only")
+	ptRowsFile = append(slices.Clone(ptRows), "--buffer")
+	ptBulkFile = append(slices.Clone(ptBulk), "--buffer")
+)
 
 var compareStrategies = map[string][]compareStrategy{
 	"purge": {
-		{Name: "pt-archiver, default options", PT: []string{}},
-		{Name: "pt-archiver, 1000 rows per commit", PT: []string{"--limit", "1000", "--commit-each"}},
-		{Name: "pt-archiver, bulk delete", PT: []string{"--limit", "1000", "--bulk-delete"}},
-		{Name: "pt-archiver, bulk delete, date index", PT: []string{"--limit", "1000", "--bulk-delete"}, ByDate: true},
+		{Name: "pt-archiver, default options", PT: []string{}, Workers: 1},
+		{Name: "pt-archiver, 1000 rows per commit", PT: ptRows, Workers: 1},
+		{Name: "pt-archiver, bulk delete", PT: ptBulk, Workers: 1},
+		{Name: "pt-archiver, bulk delete, keys only", PT: ptBulkKeys, Workers: 1},
+		{Name: "pt-archiver, bulk delete, date index", PT: ptBulk, ByDate: true, Workers: 1},
+		{Name: "pt-archiver, bulk delete, date index, 4 processes", PT: ptBulk, ByDate: true, Workers: 4},
 		{Name: "tp-archiver, default options", Workers: 1},
 		{Name: "tp-archiver, 4 workers", Workers: 4},
 		{Name: "tp-archiver, date index", ByDate: true, Workers: 1},
 		{Name: "tp-archiver, date index, 4 workers", ByDate: true, Workers: 4},
 	},
 	"archive": {
-		{Name: "pt-archiver, default options", PT: []string{}},
-		{Name: "pt-archiver, 1000 rows per commit", PT: []string{"--limit", "1000", "--commit-each", "--buffer"}},
-		{Name: "pt-archiver, bulk delete", PT: []string{"--limit", "1000", "--bulk-delete", "--buffer"}},
-		{Name: "pt-archiver, bulk delete, date index", PT: []string{"--limit", "1000", "--bulk-delete", "--buffer"}, ByDate: true},
+		{Name: "pt-archiver, default options", PT: []string{}, Workers: 1},
+		{Name: "pt-archiver, 1000 rows per commit", PT: ptRowsFile, Workers: 1},
+		{Name: "pt-archiver, bulk delete", PT: ptBulkFile, Workers: 1},
+		{Name: "pt-archiver, bulk delete, date index", PT: ptBulkFile, ByDate: true, Workers: 1},
+		{Name: "pt-archiver, bulk delete, date index, 4 processes", PT: ptBulkFile, ByDate: true, Workers: 4},
 		{Name: "tp-archiver, default options (Parquet)", Format: "parquet", Workers: 1},
 		{Name: "tp-archiver, JSON lines", Format: "jsonl", Workers: 1},
 		{Name: "tp-archiver, JSON lines, 4 workers", Format: "jsonl", Workers: 4},
@@ -66,6 +83,9 @@ var compareStrategies = map[string][]compareStrategy{
 
 type compareResult struct {
 	benchResult
+	// Error is set when a command failed before the time limit.
+	Error string `json:"error,omitempty"`
+	// Statements includes preparing and closing prepared statements.
 	Statements int64 `json:"statements"`
 	// ArchivedOnly and Lost compare the archive with the table: rows that were
 	// archived but not deleted, and rows that were deleted but not archived.
@@ -93,6 +113,10 @@ func TestComparePtArchiver(t *testing.T) {
 	if err != nil {
 		t.Fatalf("TP_BENCH_REPS: %v", err)
 	}
+	only, err := regexp.Compile(os.Getenv("TP_BENCH_STRATEGIES"))
+	if err != nil {
+		t.Fatalf("TP_BENCH_STRATEGIES: %v", err)
+	}
 	c := &comparison{
 		bench:     &bench{T: t, dsn: "root@tcp(127.0.0.1:3306)/test", rows: n, want: map[string]benchWant{}},
 		container: container,
@@ -111,7 +135,9 @@ func TestComparePtArchiver(t *testing.T) {
 				}
 				strategies := compareStrategies[kind]
 				for i := range strategies {
-					c.run(kind, sc, strategies[(i+rep-1)%len(strategies)], rep)
+					if st := strategies[(i+rep-1)%len(strategies)]; only.MatchString(st.Name) {
+						c.run(kind, sc, st, rep)
+					}
 				}
 			}
 		}
@@ -153,26 +179,71 @@ func (c *comparison) describe() {
 	c.Log(c.info)
 }
 
-// command returns the command line for a strategy.
-func (c *comparison) command(kind string, sc benchScenario, st compareStrategy, where, dir string) []string {
+// commands returns the command lines for a strategy, to be run at once.
+func (c *comparison) commands(kind string, sc benchScenario, st compareStrategy, dir string) [][]string {
 	if st.PT == nil {
-		return []string{"tp-archiver", "run", "-config", filepath.Join(dir, "config.yaml")}
+		return [][]string{{"tp-archiver", "run", "-config", filepath.Join(dir, "config.yaml")}}
 	}
 	dsn := "h=127.0.0.1,P=3306,u=root,D=test,t=" + benchTable
 	if st.ByDate {
 		dsn += ",i=" + sc.Column
 	}
-	args := []string{"pt-archiver", "--source", dsn, "--where", where,
-		// MySQL 8 remembers the auto-increment counter, so the row with the
-		// highest key needs no protection. tp-archiver does the same.
-		"--no-safe-auto-increment",
-		"--no-version-check", "--no-check-charset", "--charset", "utf8mb4"}
-	if kind == "purge" {
-		args = append(args, "--purge")
-	} else {
-		args = append(args, "--file", filepath.Join(dir, "rows.tsv"))
+	var all [][]string
+	total := c.rows / 1000 * sc.PerMille
+	for i := range st.Workers {
+		where := dateBefore(sc.Column, total*(i+1)/st.Workers)
+		if i > 0 {
+			where = fmt.Sprintf("%s >= '2020-01-01' + INTERVAL %d SECOND AND %s", sc.Column, total*i/st.Workers, where)
+		}
+		args := []string{"pt-archiver", "--source", dsn, "--where", where,
+			// MySQL 8 remembers the auto-increment counter, so the row with the
+			// highest key needs no protection. tp-archiver does the same.
+			"--no-safe-auto-increment",
+			"--no-version-check", "--no-check-charset", "--charset", "utf8mb4"}
+		if kind == "purge" {
+			args = append(args, "--purge")
+		} else {
+			args = append(args, "--file", filepath.Join(dir, fmt.Sprintf("rows-%d.tsv", i)))
+		}
+		all = append(all, append(args, st.PT...))
 	}
-	return append(args, st.PT...)
+	return all
+}
+
+func dateBefore(column string, seconds int) string {
+	return fmt.Sprintf("%s < '2020-01-01' + INTERVAL %d SECOND", column, seconds)
+}
+
+// tools runs commands at the same time and waits for all of them.
+func (c *comparison) tools(all [][]string) (string, error) {
+	outs, errs := make([]string, len(all)), make([]error, len(all))
+	var wg sync.WaitGroup
+	for i, args := range all {
+		wg.Go(func() { outs[i], errs[i] = c.tool(args...) })
+	}
+	wg.Wait()
+	return strings.Join(outs, "\n"), errors.Join(errs...)
+}
+
+// topStatements lists what the server has run most often since it started,
+// including a few statements of this test.
+func (c *comparison) topStatements() string {
+	c.Helper()
+	rows, err := c.db.Query("SELECT COUNT_STAR, LEFT(DIGEST_TEXT, 150) FROM performance_schema.events_statements_summary_by_digest WHERE DIGEST_TEXT IS NOT NULL ORDER BY COUNT_STAR DESC LIMIT 6")
+	if err != nil {
+		c.Fatal(err)
+	}
+	defer rows.Close()
+	var out strings.Builder
+	for rows.Next() {
+		var n int64
+		var text string
+		if err := rows.Scan(&n, &text); err != nil {
+			c.Fatal(err)
+		}
+		fmt.Fprintf(&out, "%8d x %s\n", n, text)
+	}
+	return out.String()
 }
 
 // config is tp-archiver's job file. Settings that are left out have their
@@ -210,7 +281,7 @@ func (c *comparison) run(kind string, sc benchScenario, st compareStrategy, rep 
 	}
 	label := kind + ": " + sc.Name + ": " + st.Name
 
-	where := fmt.Sprintf("%s < '2020-01-01' + INTERVAL %d SECOND", sc.Column, c.rows/1000*sc.PerMille)
+	where := dateBefore(sc.Column, c.rows/1000*sc.PerMille)
 	c.exec("DROP TABLE IF EXISTS tp_bench_saved")
 	c.exec("CREATE TABLE tp_bench_saved AS SELECT * FROM " + benchTable + " WHERE " + where)
 	var expected int64
@@ -221,39 +292,45 @@ func (c *comparison) run(kind string, sc benchScenario, st compareStrategy, rep 
 		c.Fatal(err)
 	}
 	defer os.RemoveAll(dir)
-	args := c.command(kind, sc, st, where, dir)
+	all := c.commands(kind, sc, st, dir)
+	_, described := c.queries[label]
 	if st.PT == nil {
 		if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(c.config(kind, sc, st, where, dir)), 0o644); err != nil {
 			c.Fatal(err)
 		}
-	} else if _, ok := c.queries[label]; !ok {
-		out, err := c.tool(append(slices.Clone(args), "--dry-run")...)
+	} else if !described {
+		out, err := c.tool(append(slices.Clone(all[len(all)-1]), "--dry-run")...)
 		if err != nil {
 			c.Fatalf("%s: dry run: %v\n%s", label, err, out)
 		}
-		c.queries[label] = out
+		c.queries[label] = strings.Join(all[len(all)-1], " ") + "\n" + out
 	}
 	c.restart()
 
 	res := compareResult{benchResult: benchResult{Kind: kind, Scenario: sc.Name, Strategy: st.Name, Rep: rep, Expected: expected}}
-	names := []string{"Innodb_rows_read", "Innodb_data_read", "Sort_rows", "Questions"}
+	names := []string{"Innodb_rows_read", "Innodb_data_read", "Sort_rows",
+		"Questions", "Com_stmt_prepare", "Com_stmt_close"} // Questions leaves out the other two
 	before := make([]int64, len(names))
 	for i, name := range names {
 		before[i] = c.status(name)
 	}
 	start := time.Now()
-	out, err := c.tool(args...)
+	out, err := c.tools(all)
 	res.Seconds = time.Since(start).Seconds()
 	delta := make([]int64, len(names))
 	for i, name := range names {
 		delta[i] = c.status(name) - before[i]
 	}
-	res.RowsRead, res.MBRead, res.Sorted, res.Statements = delta[0], float64(delta[1])/(1<<20), delta[2], delta[3]
+	res.RowsRead, res.MBRead, res.Sorted, res.Statements = delta[0], float64(delta[1])/(1<<20), delta[2], delta[3]+delta[4]+delta[5]
+	if !described {
+		c.queries[label] += c.topStatements()
+	}
 	if err != nil {
 		if res.Seconds < benchLimit.Seconds() {
-			c.Fatalf("%s: %v\n%s", label, err, tail(out))
+			res.Error = fmt.Sprintf("%v: %s", err, tail(out))
+		} else {
+			res.TimedOut = true
 		}
-		res.TimedOut = true
 		c.killQueries()
 		time.Sleep(2 * time.Second) // lets the server roll back
 	}
@@ -446,7 +523,8 @@ func (c *comparison) report() {
 		return
 	}
 	var md, queries strings.Builder
-	fmt.Fprintf(&md, "%s\n\nTotals are medians of whole commands, with the fastest and slowest run in brackets. The other columns are from the median run, except the last two, which are the worst of all runs. Every run starts with a cold buffer pool and is stopped after %.0f s.\n",
+	fmt.Fprintf(&md, "%s\n\nTotals are medians of whole commands, with the fastest and slowest run in brackets. The other columns are from the median run (the slower one of two), except the last three, which are the worst of all runs. Every run starts with a cold buffer pool and is stopped after %.0f s.\n\n"+
+		"With one worker, tp-archiver still reads the next chunk while it processes the current one. When archiving, it syncs every chunk to disk and reads it back before deleting. pt-archiver documents only that it flushes its file.\n",
 		c.info, benchLimit.Seconds())
 	for _, kind := range []string{"purge", "archive"} {
 		for _, sc := range benchScenarios {
@@ -466,7 +544,7 @@ func (c *comparison) report() {
 				}
 			}
 			if table.Len() > 0 {
-				fmt.Fprintf(&md, "\n### %s: %s\n\n| Strategy | Total | Runs | Rows per second | Statements | Rows read by InnoDB | Read from disk | Archive size | Rows not deleted | Deleted, not archived |\n|---|---|---|---|---|---|---|---|---|---|\n%s",
+				fmt.Fprintf(&md, "\n### %s: %s\n\n| Strategy | Total | Runs | Rows per second | Statements | Rows read by InnoDB | Read from disk | Archive size | Rows not deleted | Archived twice | Deleted, not archived |\n|---|---|---|---|---|---|---|---|---|---|---|\n%s",
 					kind, sc.Name, table.String())
 			}
 		}
@@ -488,19 +566,27 @@ func (c *comparison) report() {
 func summarizeComparison(runs []compareResult) string {
 	slices.SortFunc(runs, func(x, y compareResult) int { return cmp.Compare(x.Seconds, y.Seconds) })
 	plain := make([]benchResult, len(runs))
-	var left, lost int64
+	var left, twice, lost int64
+	failed := 0
 	for i, r := range runs {
 		plain[i] = r.benchResult
 		left = max(left, r.Expected-r.Rows)
+		twice = max(twice, r.Duplicates)
 		lost = max(lost, r.Lost)
+		if r.Error != "" {
+			failed++
+		}
 	}
 	mid := runs[len(runs)/2]
-	size, missing := "-", "-"
-	if mid.Kind == "archive" {
-		size, missing = fmt.Sprintf("%.0f MB", float64(mid.Bytes)/(1<<20)), strconv.FormatInt(lost, 10)
+	total, size, archive := totalCell(plain), "-", "- | -"
+	if failed > 0 {
+		total = fmt.Sprintf("%d of %d runs failed", failed, len(runs))
 	}
-	return fmt.Sprintf("%s | %d | %.0f | %d | %d | %.0f MB | %s | %d | %s", totalCell(plain), len(runs),
-		float64(mid.Rows)/mid.Seconds, mid.Statements, mid.RowsRead, mid.MBRead, size, left, missing)
+	if mid.Kind == "archive" {
+		size, archive = fmt.Sprintf("%.0f MB", float64(mid.Bytes)/(1<<20)), fmt.Sprintf("%d | %d", twice, lost)
+	}
+	return fmt.Sprintf("%s | %d | %.0f | %d | %d | %.0f MB | %s | %d | %s", total, len(runs),
+		float64(mid.Rows)/mid.Seconds, mid.Statements, mid.RowsRead, mid.MBRead, size, left, archive)
 }
 
 func TestReadArchive(t *testing.T) {
