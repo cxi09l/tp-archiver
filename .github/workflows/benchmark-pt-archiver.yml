@@ -14,12 +14,17 @@ on:
       strategies:
         description: Run only the strategies matching this regular expression
         default: ""
+      memory:
+        description: MySQL buffer pool size
+        type: choice
+        options: [128M, 256M, 512M, 1G, 2G]
+        default: 128M
 
 permissions:
   contents: read
 
 concurrency:
-  group: benchmark-pt-archiver-${{ github.ref }}
+  group: benchmark-pt-archiver-${{ github.ref }}-${{ inputs.memory }}
   cancel-in-progress: true
 
 jobs:
@@ -40,7 +45,7 @@ jobs:
         run: >-
           docker run -d --name mysql --restart always -p 127.0.0.1:3306:3306
           -e MYSQL_ALLOW_EMPTY_PASSWORD=yes -e MYSQL_DATABASE=test mysql:8.4
-          --innodb-buffer-pool-size=128M
+          --innodb-buffer-pool-size=${{ inputs.memory }}
           --innodb-buffer-pool-dump-at-shutdown=OFF
           --innodb-buffer-pool-load-at-startup=OFF
           --innodb-fast-shutdown=0
