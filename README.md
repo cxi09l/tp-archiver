@@ -84,7 +84,9 @@ read times. In whole purges, `order_by` took 12.1 s against 18.6 s for the oldes
 Other conditions in `where` are checked row by row. With `order_by`, old rows that fail
 them are read again on every run.
 
-See [docs/benchmarks.md](docs/benchmarks.md) for the method and its limits.
+See [docs/benchmarks.md](docs/benchmarks.md) for the method and its limits, and
+[docs/pt-archiver-comparison.md](docs/pt-archiver-comparison.md) for the same table
+archived with pt-archiver.
 
 Limits that keep these safe:
 

@@ -1,0 +1,154 @@
+# Comparison with pt-archiver
+
+How fast is tp-archiver next to pt-archiver 3.7.2, the archiving tool in Percona Toolkit,
+on the same MySQL table?
+
+## Conclusions
+
+- **When pt-archiver is tuned, the two are close.** Comparing the fastest setup of each,
+  one tp-archiver worker took 15 to 29% less time than one pt-archiver process. Part of
+  that is concurrency: one worker reads ahead on a second connection, while one process
+  does one thing at a time.
+- **With four at once on old rows stored together, there is no clear winner.** The ranges
+  of the runs overlap. pt-archiver has no option for this: it was started four times, each
+  with its own date range.
+- **pt-archiver was faster at walking the date index for spread-out rows,** in all four
+  comparisons: 20.7 s against 25.4 s for a purge and 21.5 s against 24.9 s for an archive,
+  and with four at once 16.6 s against 21.4 s and 16.5 s against 21.5 s. With one worker,
+  tp-archiver read about twice as much from disk. The cause was not investigated. Both
+  tools have a faster setup for this job.
+- **With default options the gap is large:** 20.2 s against 273.7 s for the oldest 10%.
+  pt-archiver deletes and commits one row at a time unless told otherwise.
+- **Both were correct.** In all 118 runs, no row was lost, archived twice, or deleted
+  without matching.
+
+| Job | Fastest pt-archiver, 1 process | Fastest tp-archiver, 1 worker |
+|---|---|---|
+| Purge the oldest 10% | 15.1 s (14.7 to 16.4) | 12.4 s (12.1 to 13.1) |
+| Archive the oldest 10% | 17.1 s (16.7 to 17.2) | 14.6 s (14.4 to 15.3) |
+| Purge 1%, spread out | 13.2 s (12.9 to 16.1) | 9.6 s (9.4 to 10.2) |
+| Archive 1%, spread out | 14.2 s (13.5 to 15.3) | 10.0 s (9.5 to 10.6) |
+
+## Differences that affect the numbers
+
+- When archiving, tp-archiver syncs each chunk to disk, reads it back to compare
+  checksums, and saves its progress before it deletes. pt-archiver documents that it
+  flushes its file. The archive times do not buy the same guarantees.
+- Every pt-archiver archive run except the default one used `--buffer`, which flushes the
+  file once per commit instead of after every row. Its manual says that this is faster but
+  can lose data in a crash.
+- pt-archiver wrote tab-separated text. tp-archiver wrote JSON lines, or Parquet by default.
+
+## Tuning pt-archiver
+
+- Set `--limit` and `--commit-each`. The defaults are one row per query and per commit.
+- For old rows stored together, add `--bulk-delete`, and `i=` with the date index. These
+  cut the purge from 70.3 s to 21.0 s and then to 15.1 s.
+- For spread-out rows, `--bulk-delete` did not help (16.0 s against 13.2 s), because each
+  bulk delete scans the chunk's whole key range again.
+- Give `--commit-each` together with `--bulk-delete`. The manual says that the second
+  implies the first, but without it 3.7.2 sent an extra statement for every row. In a trial
+  on 200,000 rows, adding it cut a purge from 3.7 s to 0.7 s. This is a
+  [known report](https://bugs.launchpad.net/bugs/1610259).
+- `--primary-key-only` made no measurable difference to these purges.
+
+## Method
+
+- MySQL 8.4.13 on a GitHub Actions runner with 4 CPUs, 28 December 2026.
+- The table, the cold start before every run and the server settings are those of the
+  [scan benchmarks](benchmarks.md): 5,000,000 rows, 1,223 MB, a 128 MB buffer pool and no
+  binary log. Connections are not encrypted.
+- pt-archiver is the unmodified program from the `percona/percona-toolkit:3.7.2` image.
+  Both tools run in that container and are started in the same way.
+- Every pt-archiver run, including "default options", also has `--no-version-check`,
+  `--no-check-charset`, `--charset utf8mb4` and `--no-safe-auto-increment`. The last one
+  turns off a protection that MySQL 8 does not need, and that tp-archiver skips there too.
+- Both use chunks of 1,000 rows, except pt-archiver with default options.
+- "Statements" includes preparing and closing prepared statements, so most tp-archiver
+  queries count three times and pt-archiver's count once.
+- Archives go to a local disk.
+- Times are for the whole command. They are medians of three runs, with the fastest and
+  slowest in brackets. A run is stopped after 300 s.
+- After every run, the rows missing from the table are compared with the rows that should
+  have been deleted, and with the rows in the archive, including the payload.
+
+"Date index" means `i=` in pt-archiver's DSN and `order_by` in tp-archiver.
+
+## Results
+
+### Purge, oldest 10% (499,999 rows)
+
+| Setup | Total | Statements | Read from disk |
+|---|---|---|---|
+| pt-archiver, default options | 273.7 s (267.2 to 274.9) | 1500027 | 1622 MB |
+| pt-archiver, 1000 rows per commit | 70.3 s (69.4 to 71.4) | 506024 | 2549 MB |
+| pt-archiver, bulk delete | 21.0 s (20.8 to 22.4) | 6525 | 2591 MB |
+| pt-archiver, bulk delete, keys only | 20.8 s (19.7 to 21.1) | 6525 | 2601 MB |
+| pt-archiver, bulk delete, date index | 15.1 s (14.7 to 16.4) | 6525 | 333 MB |
+| pt-archiver, bulk delete, date index, 4 processes | 11.4 s (9.7 to 12.5) | 6598 | 645 MB |
+| tp-archiver, default options | 20.2 s (20.1 to 20.6) | 3612 | 1816 MB |
+| tp-archiver, 4 workers | 17.6 s (17.3 to 18.7) | 3685 | 2132 MB |
+| tp-archiver, date index | 12.4 s (12.1 to 13.1) | 3012 | 417 MB |
+| tp-archiver, date index, 4 workers | 10.3 s (10.0 to 11.0) | 3069 | 653 MB |
+
+### Purge, 1% spread out (50,125 rows)
+
+| Setup | Total | Statements | Read from disk |
+|---|---|---|---|
+| pt-archiver, default options | 30.5 s (29.9 to 31.0) | 150405 | 1359 MB |
+| pt-archiver, 1000 rows per commit | 13.2 s (12.9 to 16.1) | 50758 | 1471 MB |
+| pt-archiver, bulk delete | 16.0 s (15.6 to 17.1) | 684 | 1800 MB |
+| pt-archiver, bulk delete, keys only | 16.0 s (15.1 to 18.1) | 684 | 1805 MB |
+| pt-archiver, bulk delete, date index | 20.7 s (20.4 to 21.0) | 684 | 1210 MB |
+| pt-archiver, bulk delete, date index, 4 processes | 16.6 s (16.5 to 17.0) | 762 | 2043 MB |
+| tp-archiver, default options | 9.6 s (9.4 to 10.2) | 915 | 1528 MB |
+| tp-archiver, 4 workers | 9.0 s (8.9 to 10.2) | 939 | 1475 MB |
+| tp-archiver, date index | 25.4 s (24.8 to 25.6) | 318 | 2392 MB |
+| tp-archiver, date index, 4 workers | 21.4 s (21.4 to 21.5) | 330 | 2144 MB |
+
+### Archive, oldest 10% (499,999 rows)
+
+| Setup | Total | Statements | Read from disk | Archive size |
+|---|---|---|---|---|
+| pt-archiver, default options | over 300 s (one run) | 1500025 | 1308 MB | 116 MB |
+| pt-archiver, 1000 rows per commit | 72.8 s (72.8 to 77.9) | 506024 | 2547 MB | 116 MB |
+| pt-archiver, bulk delete | 22.5 s (21.9 to 23.9) | 6525 | 2572 MB | 116 MB |
+| pt-archiver, bulk delete, date index | 17.1 s (16.7 to 17.2) | 6525 | 398 MB | 116 MB |
+| pt-archiver, bulk delete, date index, 4 processes | 10.9 s (10.7 to 11.7) | 6598 | 593 MB | 116 MB |
+| tp-archiver, default options (Parquet) | 22.1 s (21.5 to 22.3) | 3612 | 1730 MB | 18 MB |
+| tp-archiver, JSON lines | 21.1 s (20.9 to 22.1) | 3612 | 1715 MB | 145 MB |
+| tp-archiver, JSON lines, 4 workers | 18.6 s (18.6 to 18.8) | 3727 | 2116 MB | 145 MB |
+| tp-archiver, JSON lines, date index | 14.6 s (14.4 to 15.3) | 3012 | 396 MB | 145 MB |
+| tp-archiver, JSON lines, date index, 4 workers | 11.6 s (11.3 to 12.2) | 3121 | 633 MB | 145 MB |
+
+The default pt-archiver run had deleted every row when it was stopped, but had not exited.
+
+### Archive, 1% spread out (50,125 rows)
+
+| Setup | Total | Statements | Read from disk | Archive size |
+|---|---|---|---|---|
+| pt-archiver, default options | 31.9 s (29.9 to 32.9) | 150405 | 1357 MB | 12 MB |
+| pt-archiver, 1000 rows per commit | 14.2 s (13.5 to 15.3) | 50758 | 1432 MB | 12 MB |
+| pt-archiver, bulk delete | 16.3 s (15.5 to 17.9) | 684 | 1840 MB | 12 MB |
+| pt-archiver, bulk delete, date index | 21.5 s (20.9 to 21.5) | 684 | 1272 MB | 12 MB |
+| pt-archiver, bulk delete, date index, 4 processes | 16.5 s (16.4 to 16.7) | 762 | 2016 MB | 12 MB |
+| tp-archiver, default options (Parquet) | 10.6 s (9.7 to 10.6) | 915 | 1542 MB | 2 MB |
+| tp-archiver, JSON lines | 10.0 s (9.5 to 10.6) | 915 | 1482 MB | 15 MB |
+| tp-archiver, JSON lines, 4 workers | 10.0 s (9.0 to 10.0) | 930 | 1480 MB | 15 MB |
+| tp-archiver, JSON lines, date index | 24.9 s (24.7 to 26.8) | 318 | 2347 MB | 15 MB |
+| tp-archiver, JSON lines, date index, 4 workers | 21.5 s (21.4 to 21.7) | 326 | 2176 MB | 15 MB |
+
+The payload in the test table compresses well, so the Parquet sizes are not typical.
+
+## Limits
+
+- One machine, one table shape and one run of the benchmark, on an idle server.
+- The server was on the same machine. With a slower network, every statement costs more,
+  which should hurt setups that send one per row.
+- For spread-out rows, four pt-archiver processes were tried only on the date index, not on
+  separate key ranges, which may be faster. Those rows do not compare the best of each.
+- Only one chunk size was tried. Larger chunks may favour either tool.
+- Crashes, replication lag, uploads to S3 and archiving into another table were not tested.
+- This project is ours, not Percona's. To repeat the measurements, start the **Benchmark
+  against pt-archiver** workflow by hand. It takes about 2 hours and 20 minutes, and leaves
+  the raw results and pt-archiver's exact commands as an artifact.
