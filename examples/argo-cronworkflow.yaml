@@ -1,0 +1,29 @@
+# For Argo Workflows 3.6 or later. It uses the same ConfigMap and Secret as
+# kubernetes-job.yaml.
+apiVersion: argoproj.io/v1alpha1
+kind: CronWorkflow
+metadata:
+  name: tp-archiver
+spec:
+  schedules: ["0 2 * * *"]
+  timezone: Asia/Jakarta
+  concurrencyPolicy: Forbid
+  workflowSpec:
+    entrypoint: archive
+    volumes:
+      - name: config
+        configMap:
+          name: tp-archiver
+    templates:
+      - name: archive
+        container:
+          image: ghcr.io/tupora/tp-archiver:0.1.0
+          command: [tp-archiver]
+          args: [run, -config=/etc/tp-archiver/tp-archiver.yaml, -dry-run, orders]
+          envFrom:
+            - secretRef:
+                name: tp-archiver
+          volumeMounts:
+            - name: config
+              mountPath: /etc/tp-archiver
+              readOnly: true

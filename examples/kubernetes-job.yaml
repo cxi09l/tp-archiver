@@ -1,0 +1,27 @@
+# A single run, without the Helm chart. It expects:
+#   kubectl create configmap tp-archiver --from-file=tp-archiver.yaml
+#   kubectl create secret generic tp-archiver --from-env-file=.env
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: tp-archiver-
+spec:
+  backoffLimit: 1
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: tp-archiver
+          image: ghcr.io/tupora/tp-archiver:0.1.0
+          args: [run, -config=/etc/tp-archiver/tp-archiver.yaml, -dry-run, orders]
+          envFrom:
+            - secretRef:
+                name: tp-archiver
+          volumeMounts:
+            - name: config
+              mountPath: /etc/tp-archiver
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: tp-archiver

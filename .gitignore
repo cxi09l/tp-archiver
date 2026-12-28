@@ -1,0 +1,5 @@
+/tp-archiver
+/tp-archiver.yaml
+/dist/
+.env
+.DS_Store

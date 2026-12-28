@@ -1,0 +1,43 @@
+# Argo CD keeps the chart in sync with Git. Kubernetes runs the CronJob.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: tp-archiver
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/tupora/tp-archiver
+    targetRevision: main # pin a tag or commit in production
+    path: charts/tp-archiver
+    helm:
+      valuesObject:
+        schedules:
+          - name: nightly
+            schedule: "0 2 * * *"
+            timeZone: Asia/Jakarta
+            jobs: [orders]
+            dryRun: true
+        config:
+          jobs:
+            - name: orders
+              source:
+                driver: mysql
+                dsn_env: TP_MYSQL_DSN
+                table: orders
+                key: id
+                where: "created_at < NOW() - INTERVAL 90 DAY"
+                order_by: created_at
+              sink:
+                driver: s3
+                bucket: my-archive
+                region: ap-southeast-1
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: tp-archiver
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true

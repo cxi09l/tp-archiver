@@ -1,0 +1,42 @@
+# Connection strings are read from the environment variables named here.
+# MySQL DSN format: user:password@tcp(host:3306)/database
+jobs:
+  # Move old orders to S3 as Parquet, then delete them from MySQL.
+  - name: orders
+    mode: archive # archive (default), copy or purge
+    source:
+      driver: mysql
+      dsn_env: TP_MYSQL_DSN
+      replica_dsn_env: TP_MYSQL_REPLICA_DSN
+      table: orders
+      key: id # one indexed, unique column
+      where: "created_at < NOW() - INTERVAL 90 DAY"
+      # Walk the index on created_at instead of the primary key, so only
+      # matching rows are read. Without such an index, remove this line; each
+      # query then scans at most scan_window keys (default 50000).
+      order_by: created_at
+    sink:
+      driver: s3
+      bucket: my-archive
+      prefix: production
+      region: ap-southeast-1
+      # endpoint: minio.example.com # for S3-compatible stores
+    format: parquet # parquet (default), jsonl or jsonl.gz
+    chunk_size: 1000
+    workers: 4 # chunks uploaded, verified and deleted at once
+    sleep: 100ms
+    max_lag: 5s
+    max_run_time: 1h
+
+  # Copy events to a mounted volume and keep the rows.
+  - name: events
+    mode: copy
+    source:
+      driver: mysql
+      dsn_env: TP_MYSQL_DSN
+      table: events
+      key: id
+    sink:
+      driver: local
+      path: /archive
+    format: jsonl.gz

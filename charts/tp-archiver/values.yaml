@@ -1,0 +1,61 @@
+image:
+  repository: ghcr.io/tupora/tp-archiver
+  tag: "" # defaults to the chart's appVersion
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# One CronJob is created per entry. Do not put the same job in two entries:
+# their runs could overlap.
+schedules:
+  - name: nightly
+    schedule: "0 2 * * *"
+    timeZone: Etc/UTC
+    jobs: [] # names from config.jobs; empty runs all of them
+    dryRun: true # set to false once the logs show what you expect
+
+# The tp-archiver config file. See examples/config.yaml in the repository.
+config:
+  jobs:
+    - name: orders
+      mode: archive
+      source:
+        driver: mysql
+        dsn_env: TP_MYSQL_DSN
+        table: orders
+        key: id
+        where: "created_at < NOW() - INTERVAL 90 DAY"
+        order_by: created_at
+      sink:
+        driver: s3
+        bucket: my-archive
+        region: us-east-1
+
+# Secret whose keys become environment variables, such as TP_MYSQL_DSN,
+# AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY. It must already exist.
+existingSecret: tp-archiver
+
+serviceAccount:
+  create: true
+  name: "" # defaults to the release's full name
+  annotations: {} # for example eks.amazonaws.com/role-arn
+
+suspend: false
+backoffLimit: 1
+activeDeadlineSeconds: null
+successfulJobsHistoryLimit: 3
+failedJobsHistoryLimit: 3
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    memory: 512Mi
+
+# For the local sink: mount a volume at the sink's path.
+volumes: []
+volumeMounts: []
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

@@ -1,0 +1,175 @@
+package mysql
+
+import (
+	"context"
+	"math"
+	"os"
+	"reflect"
+	"testing"
+
+	"github.com/tupora/tp-archiver/internal/core"
+	"github.com/tupora/tp-archiver/internal/format"
+	"github.com/tupora/tp-archiver/internal/sink/local"
+)
+
+func TestSelectQuery(t *testing.T) {
+	cases := []struct {
+		name           string
+		src            Source
+		cursor, window any
+		want           string
+		args           []any
+	}{
+		{
+			name: "first read",
+			src:  Source{cfg: Config{Table: "or`ders", Key: "id"}},
+			want: "SELECT * FROM `or``ders` ORDER BY `id` LIMIT ?",
+			args: []any{10},
+		},
+		{
+			name:   "key window",
+			src:    Source{cfg: Config{Table: "t", Key: "id", Where: "a = 1 OR b = 2"}, keepFrom: int64(99)},
+			cursor: int64(5), window: int64(50),
+			want: "SELECT * FROM `t` WHERE (a = 1 OR b = 2) AND `id` < ? AND `id` > ? AND `id` <= ? ORDER BY `id` LIMIT ?",
+			args: []any{int64(99), int64(5), int64(50), 10},
+		},
+		{
+			name:   "order by",
+			src:    Source{cfg: Config{Table: "t", Key: "id", OrderBy: "at"}},
+			cursor: []any{"2024-01-01", int64(5)},
+			want:   "SELECT * FROM `t` WHERE `at` >= ? AND (`at` > ? OR `id` > ?) ORDER BY `at`, `id` LIMIT ?",
+			args:   []any{"2024-01-01", "2024-01-01", int64(5), 10},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, args, err := tc.src.selectQuery(tc.cursor, tc.window, 10)
+			if err != nil || got != tc.want || !reflect.DeepEqual(args, tc.args) {
+				t.Errorf("got  %s %v (%v)\nwant %s %v", got, args, err, tc.want, tc.args)
+			}
+		})
+	}
+}
+
+func TestDeleteQuery(t *testing.T) {
+	s := &Source{cfg: Config{Table: "t", Key: "id", Where: "a = 1 OR b = 2", OrderBy: "at"}}
+	want := "DELETE FROM `t` WHERE `id` IN (?,?,?) AND (a = 1 OR b = 2)"
+	if got := s.deleteQuery(3); got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}
+
+func TestRemembersAutoIncrement(t *testing.T) {
+	for version, want := range map[string]bool{
+		"5.7.44-log":             false,
+		"8.0.36":                 true,
+		"8.4.3":                  true,
+		"10.1.48-MariaDB":        false,
+		"10.11.6-MariaDB-ubu22":  true,
+		"5.5.5-10.4.12-MariaDB":  false, // proxy prefix: err on the safe side
+		"something unparseable!": false,
+	} {
+		if got := remembersAutoIncrement(version); got != want {
+			t.Errorf("%s: got %v, want %v", version, got, want)
+		}
+	}
+}
+
+func TestConvertRejectsInvalidText(t *testing.T) {
+	if _, err := convert([]byte{0xff}, core.KindString); err == nil {
+		t.Fatal("expected an error for invalid UTF-8")
+	}
+}
+
+// TestArchiveIntegration needs a disposable MySQL database, for example
+// TP_TEST_MYSQL_DSN='root:test@tcp(127.0.0.1:3306)/test'.
+func TestArchiveIntegration(t *testing.T) {
+	dsn := os.Getenv("TP_TEST_MYSQL_DSN")
+	if dsn == "" {
+		t.Skip("TP_TEST_MYSQL_DSN is not set")
+	}
+	base := Config{DSN: dsn, Table: "tp_test_orders", Key: "id", Where: "old = 1", Deletes: true}
+	windowed, ordered, keepLast := base, base, base
+	windowed.ScanWindow = 4
+	ordered.OrderBy = "created"
+	keepLast.ScanWindow = 1000
+
+	for _, tc := range []struct {
+		name     string
+		cfg      Config
+		keepLast bool
+		archived int64
+	}{
+		{"unbounded key walk", base, false, 21},
+		{"windowed key walk", windowed, false, 21},
+		{"order by secondary index", ordered, false, 21},
+		{"highest key kept", keepLast, true, 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			setup, err := connect(ctx, dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer setup.Close()
+			exec := func(q string, args ...any) {
+				t.Helper()
+				if _, err := setup.ExecContext(ctx, q, args...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			exec("DROP TABLE IF EXISTS tp_test_orders")
+			exec(`CREATE TABLE tp_test_orders (
+				id BIGINT UNSIGNED PRIMARY KEY, old TINYINT NOT NULL, price DECIMAL(20,4),
+				ratio FLOAT, note TEXT, raw VARBINARY(8), created DATETIME(6) NOT NULL, KEY (created))`)
+			defer exec("DROP TABLE tp_test_orders")
+			// Many rows share a created value, so the cursor needs the key too.
+			dates := []string{"2024-01-02 03:04:05.000001", "2023-01-02 03:04:05.000000"}
+			for i := 1; i <= 25; i++ {
+				exec("INSERT INTO tp_test_orders VALUES (?,?,?,?,?,?,?)",
+					i, i%5 != 0, "1234567890.1234", 0.1, "héllo", []byte{0, 255}, dates[i%2])
+			}
+			exec("INSERT INTO tp_test_orders (id, old, created) VALUES (?, 1, ?)", uint64(math.MaxUint64), dates[0])
+
+			s, err := Open(ctx, tc.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			if tc.keepLast {
+				s.keepFrom = uint64(math.MaxUint64)
+			}
+
+			q, args, err := s.selectQuery(nil, nil, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			first, err := s.query(ctx, q, args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []any{uint64(1), int64(1), "1234567890.1234", 0.1, "héllo", []byte{0, 255}, dates[1]}
+			if !reflect.DeepEqual(first.Rows[0], want) {
+				t.Fatalf("got  %#v\nwant %#v", first.Rows[0], want)
+			}
+
+			sink, err := local.New(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := &core.Runner{Source: s, Sink: sink, Encoder: format.Parquet{},
+				Options: core.Options{Job: "orders", Mode: core.ModeArchive, ChunkSize: 3, Workers: 3}}
+			st, err := r.Run(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.Rows != tc.archived || st.Deleted != tc.archived {
+				t.Fatalf("unexpected state: %+v", st)
+			}
+			var left int64
+			if err := setup.QueryRowContext(ctx, "SELECT COUNT(*) FROM tp_test_orders").Scan(&left); err != nil || left != 26-tc.archived {
+				t.Fatalf("%d rows left, %v", left, err)
+			}
+		})
+	}
+}
