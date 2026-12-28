@@ -40,6 +40,7 @@ Exit codes: 0 success, 1 a job or command failed, 2 bad usage or config.
 `
 
 func main() {
+	limitMemory()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
 	stop()
@@ -136,7 +137,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 }
 
 func runJob(ctx context.Context, j config.Job, dryRun bool, log *slog.Logger) (core.State, error) {
-	src, err := openSource(ctx, j.Source, j.Mode != "copy")
+	src, err := openSource(ctx, j)
 	if err != nil {
 		return core.State{}, err
 	}
@@ -170,7 +171,8 @@ func runJob(ctx context.Context, j config.Job, dryRun bool, log *slog.Logger) (c
 	return r.Run(ctx)
 }
 
-func openSource(ctx context.Context, c config.Source, deletes bool) (core.Source, error) {
+func openSource(ctx context.Context, j config.Job) (core.Source, error) {
+	c := j.Source
 	dsn := os.Getenv(c.DSNEnv)
 	if dsn == "" {
 		return nil, fmt.Errorf("environment variable %s is not set", c.DSNEnv)
@@ -184,14 +186,16 @@ func openSource(ctx context.Context, c config.Source, deletes bool) (core.Source
 	switch c.Driver {
 	case "mysql":
 		return mysql.Open(ctx, mysql.Config{
-			DSN:        dsn,
-			ReplicaDSN: replica,
-			Table:      c.Table,
-			Key:        c.Key,
-			Where:      c.Where,
-			OrderBy:    c.OrderBy,
-			ScanWindow: c.ScanWindow,
-			Deletes:    deletes,
+			DSN:           dsn,
+			ReplicaDSN:    replica,
+			Table:         c.Table,
+			Key:           c.Key,
+			Where:         c.Where,
+			OrderBy:       c.OrderBy,
+			ScanWindow:    c.ScanWindow,
+			Deletes:       j.Mode != "copy",
+			KeysOnly:      j.Mode == "purge",
+			MaxChunkBytes: j.MaxChunkMB << 20,
 		})
 	default:
 		return nil, fmt.Errorf("unknown source driver %q", c.Driver)

@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/tupora/tp-archiver/internal/core"
@@ -47,6 +48,19 @@ func TestSelectQuery(t *testing.T) {
 			want:   "SELECT * FROM `t` WHERE `at` <= ? AND (`at` < ? OR `id` <= ?) ORDER BY `at`, `id` LIMIT ?",
 			args:   []any{"2024-01-01", "2024-01-01", int64(5), 10},
 		},
+		{
+			name:   "keys only",
+			src:    Source{cfg: Config{Table: "t", Key: "id", KeysOnly: true}},
+			cursor: int64(5),
+			want:   "SELECT `id` FROM `t` WHERE `id` > ? ORDER BY `id` LIMIT ?",
+			args:   []any{int64(5), 10},
+		},
+		{
+			name: "keys only, order by",
+			src:  Source{cfg: Config{Table: "t", Key: "id", OrderBy: "at", KeysOnly: true}},
+			want: "SELECT `at`, `id` FROM `t` ORDER BY `at`, `id` LIMIT ?",
+			args: []any{10},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -88,6 +102,72 @@ func TestConvertRejectsInvalidText(t *testing.T) {
 	}
 }
 
+// The driver reuses its memory for the next row.
+func TestCellCopiesBytes(t *testing.T) {
+	c := cell{kind: core.KindBytes}
+	src := []byte("first")
+	if err := c.Scan(src); err != nil {
+		t.Fatal(err)
+	}
+	copy(src, "other")
+	if got := string(c.v.([]byte)); got != "first" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+// TestWideRows checks on MySQL that chunks of wide rows stay small, and that
+// after the first one they are not cut short any more, which would cost a
+// connection each. See TestArchiveIntegration.
+func TestWideRows(t *testing.T) {
+	dsn := os.Getenv("TP_TEST_MYSQL_DSN")
+	if dsn == "" {
+		t.Skip("TP_TEST_MYSQL_DSN is not set")
+	}
+	ctx := context.Background()
+	db, err := connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, q := range []string{
+		"DROP TABLE IF EXISTS tp_test_wide",
+		"CREATE TABLE tp_test_wide (id INT PRIMARY KEY, body MEDIUMTEXT)",
+		"INSERT INTO tp_test_wide WITH RECURSIVE s (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 100) SELECT n, REPEAT('x', 100000) FROM s",
+	} {
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	defer db.ExecContext(ctx, "DROP TABLE tp_test_wide")
+
+	s, err := Open(ctx, Config{DSN: dsn, Table: "tp_test_wide", Key: "id", ScanWindow: 1000, MaxChunkBytes: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var cursor any
+	var sizes []int
+	total := 0
+	for {
+		c, err := s.ReadChunk(ctx, cursor, 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c == nil {
+			break
+		}
+		cursor = c.Cursor
+		if c.Len() > 0 {
+			sizes = append(sizes, c.Len())
+			total += c.Len()
+		}
+	}
+	// The first chunk ends with the row that reaches 1 MB, the others before it.
+	if total != 100 || sizes[0] != 11 || slices.Max(sizes[1:]) >= 11 {
+		t.Fatalf("read %d rows in chunks of %v", total, sizes)
+	}
+}
+
 // TestArchiveIntegration needs a disposable MySQL database, for example
 // TP_TEST_MYSQL_DSN='root:test@tcp(127.0.0.1:3306)/test'.
 func TestArchiveIntegration(t *testing.T) {
@@ -100,6 +180,8 @@ func TestArchiveIntegration(t *testing.T) {
 	windowed.ScanWindow = 4
 	ordered.OrderBy = "created"
 	keepLast.ScanWindow = 1000
+	keysOnly := func(c Config) Config { c.KeysOnly = true; return c }
+	small := func(c Config) Config { c.MaxChunkBytes = 400; return c }
 
 	for _, tc := range []struct {
 		name     string
@@ -116,6 +198,13 @@ func TestArchiveIntegration(t *testing.T) {
 		{"windowed key walk, 3 readers", windowed, false, 21, 3},
 		{"order by secondary index, 3 readers", ordered, false, 21, 3},
 		{"highest key kept, 3 readers", keepLast, true, 20, 3},
+		{"purge, windowed key walk", keysOnly(windowed), false, 21, 1},
+		{"purge, order by secondary index", keysOnly(ordered), false, 21, 1},
+		{"purge, order by secondary index, 3 readers", keysOnly(ordered), false, 21, 3},
+		{"purge, highest key kept", keysOnly(keepLast), true, 20, 1},
+		{"two rows per chunk, windowed key walk", small(windowed), false, 21, 1},
+		{"two rows per chunk, order by secondary index", small(ordered), false, 21, 1},
+		{"two rows per chunk, order by secondary index, 3 readers", small(ordered), false, 21, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -161,6 +250,12 @@ func TestArchiveIntegration(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := []any{uint64(1), int64(1), "1234567890.1234", 0.1, "héllo", []byte{0, 255}, dates[1]}
+			if tc.cfg.KeysOnly {
+				want = []any{uint64(1)}
+				if tc.cfg.OrderBy != "" {
+					want = []any{dates[1], uint64(1)}
+				}
+			}
 			if !reflect.DeepEqual(first.Rows[0], want) {
 				t.Fatalf("got  %#v\nwant %#v", first.Rows[0], want)
 			}
@@ -169,8 +264,12 @@ func TestArchiveIntegration(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			mode := core.ModeArchive
+			if tc.cfg.KeysOnly {
+				mode = core.ModePurge
+			}
 			r := &core.Runner{Source: s, Sink: sink, Encoder: format.Parquet{},
-				Options: core.Options{Job: "orders", Mode: core.ModeArchive, ChunkSize: 3, Workers: 3, Readers: tc.readers}}
+				Options: core.Options{Job: "orders", Mode: mode, ChunkSize: 3, Workers: 3, Readers: tc.readers}}
 			st, err := r.Run(ctx)
 			if err != nil {
 				t.Fatal(err)

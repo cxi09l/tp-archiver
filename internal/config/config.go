@@ -19,12 +19,14 @@ type Config struct {
 
 // Job is one archiving task against one table.
 type Job struct {
-	Name       string   `yaml:"name"`
-	Mode       string   `yaml:"mode"`
-	Source     Source   `yaml:"source"`
-	Sink       *Sink    `yaml:"sink"`
-	Format     string   `yaml:"format"`
-	ChunkSize  int      `yaml:"chunk_size"`
+	Name      string `yaml:"name"`
+	Mode      string `yaml:"mode"`
+	Source    Source `yaml:"source"`
+	Sink      *Sink  `yaml:"sink"`
+	Format    string `yaml:"format"`
+	ChunkSize int    `yaml:"chunk_size"`
+	// MaxChunkMB ends a chunk early when its rows take this much memory.
+	MaxChunkMB int      `yaml:"max_chunk_mb"`
 	Workers    int      `yaml:"workers"`
 	Readers    int      `yaml:"readers"`
 	Sleep      Duration `yaml:"sleep"`
@@ -100,6 +102,9 @@ func Parse(data []byte) (*Config, error) {
 		if j.ChunkSize == 0 {
 			j.ChunkSize = 1000
 		}
+		if j.MaxChunkMB == 0 {
+			j.MaxChunkMB = 32
+		}
 		if j.Workers == 0 {
 			j.Workers = 1
 		}
@@ -140,6 +145,7 @@ func (c *Config) validate() error {
 			"format %q is not parquet, jsonl or jsonl.gz", j.Format)
 		// MySQL allows at most 65535 placeholders in one statement.
 		check(j.ChunkSize >= 1 && j.ChunkSize <= 50000, "chunk_size must be between 1 and 50000")
+		check(j.MaxChunkMB >= 1 && j.MaxChunkMB <= 1024, "max_chunk_mb must be between 1 and 1024")
 
 		check(j.Workers >= 1 && j.Workers <= 32, "workers must be between 1 and 32")
 		check(j.Readers >= 1 && j.Readers <= 32, "readers must be between 1 and 32")

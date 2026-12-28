@@ -27,7 +27,7 @@ func TestParseAppliesDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	j := cfg.Jobs[0]
-	if j.Mode != "archive" || j.Format != "parquet" || j.ChunkSize != 1000 || j.Workers != 1 || j.Readers != 1 ||
+	if j.Mode != "archive" || j.Format != "parquet" || j.ChunkSize != 1000 || j.MaxChunkMB != 32 || j.Workers != 1 || j.Readers != 1 ||
 		time.Duration(j.Sleep) != 250*time.Millisecond {
 		t.Fatalf("unexpected job: %+v", j)
 	}
@@ -45,6 +45,7 @@ func TestParseRejectsBadConfig(t *testing.T) {
 		"copy workers":   {valid + "    mode: copy\n    workers: 2\n", "one worker"},
 		"copy readers":   {valid + "    mode: copy\n    readers: 2\n", "one reader"},
 		"many readers":   {valid + "    readers: 33\n", "readers must be"},
+		"huge chunks":    {valid + "    max_chunk_mb: 1025\n", "max_chunk_mb must be"},
 		"copy order_by":  {strings.Replace(valid, "key: id", "key: id\n      order_by: at", 1) + "    mode: copy\n", "order_by"},
 		"no jobs":        {"jobs: []\n", "no jobs"},
 		"duplicate name": {valid + strings.TrimPrefix(valid, "\njobs:\n"), "more than once"},

@@ -100,12 +100,20 @@ type compareResult struct {
 	Error string `json:"error,omitempty"`
 	// Statements includes preparing and closing prepared statements.
 	Statements int64 `json:"statements"`
+	// MemoryMB is the highest resident memory of the tool, not of the server.
+	MemoryMB float64 `json:"tool_memory_mb"`
 	// ArchivedOnly and Lost compare the archive with the table: rows that were
 	// archived but not deleted, and rows that were deleted but not archived.
 	ArchivedOnly int64 `json:"archived_not_deleted"`
 	Lost         int64 `json:"deleted_not_archived"`
 	Duplicates   int64 `json:"archived_twice"`
 	Bytes        int64 `json:"archive_bytes"`
+}
+
+func selectStrategies(kind string, only *regexp.Regexp) []compareStrategy {
+	return slices.DeleteFunc(slices.Clone(compareStrategies[kind]), func(st compareStrategy) bool {
+		return !only.MatchString(st.Name)
+	})
 }
 
 // TestComparePtArchiver runs the released pt-archiver and tp-archiver on the
@@ -146,11 +154,11 @@ func TestComparePtArchiver(t *testing.T) {
 				if !sc.Purge {
 					continue
 				}
-				strategies := compareStrategies[kind]
+				// Start each repetition with a different strategy, so that drift
+				// on the machine does not favour one of them.
+				strategies := selectStrategies(kind, only)
 				for i := range strategies {
-					if st := strategies[(i+rep-1)%len(strategies)]; only.MatchString(st.Name) {
-						c.run(kind, sc, st, rep)
-					}
+					c.run(kind, sc, strategies[(i+rep-1)%len(strategies)], rep)
 				}
 			}
 		}
@@ -172,6 +180,53 @@ func (c *comparison) tool(args ...string) (string, error) {
 		"timeout", "-s", "KILL", strconv.Itoa(int(benchLimit.Seconds()))}, args...)
 	out, err := exec.Command("docker", all...).CombinedOutput()
 	return string(out), err
+}
+
+// watchMemory follows how much memory the tools use at most, until the function
+// it returns is called. That returns the sum over all processes, in MB. It
+// needs Linux, where the processes of a container are visible from outside.
+func watchMemory() func() float64 {
+	stop, done := make(chan struct{}), make(chan float64)
+	go func() {
+		peaks := map[string]float64{} // by process
+		for {
+			dirs, _ := filepath.Glob("/proc/[0-9]*")
+			for _, dir := range dirs {
+				// A process may end at any time, so errors are not a problem.
+				if status, err := os.ReadFile(filepath.Join(dir, "status")); err == nil {
+					if name, mb := peakMemory(string(status)); name == "tp-archiver" || name == "pt-archiver" {
+						peaks[dir] = mb
+					}
+				}
+			}
+			select {
+			case <-stop:
+				total := 0.0
+				for _, mb := range peaks {
+					total += mb
+				}
+				done <- total
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+	}()
+	return func() float64 { close(stop); return <-done }
+}
+
+// peakMemory reads a process's name and its highest resident memory so far from
+// /proc/PID/status.
+func peakMemory(status string) (name string, mb float64) {
+	for line := range strings.Lines(status) {
+		switch f := strings.Fields(line); {
+		case len(f) == 2 && f[0] == "Name:":
+			name = f[1]
+		case len(f) == 3 && f[0] == "VmHWM:":
+			kb, _ := strconv.ParseFloat(f[1], 64)
+			mb = kb / 1024
+		}
+	}
+	return name, mb
 }
 
 func (c *comparison) describe() {
@@ -349,8 +404,10 @@ func (c *comparison) run(kind string, sc benchScenario, st compareStrategy, rep 
 		before[i] = c.status(name)
 	}
 	start := time.Now()
+	memory := watchMemory()
 	out, err := c.tools(all)
 	res.Seconds = time.Since(start).Seconds()
+	res.MemoryMB = memory()
 	delta := make([]int64, len(names))
 	for i, name := range names {
 		delta[i] = c.status(name) - before[i]
@@ -578,7 +635,7 @@ func (c *comparison) report() {
 				}
 			}
 			if table.Len() > 0 {
-				fmt.Fprintf(&md, "\n### %s: %s\n\n| Strategy | Total | Runs | Rows per second | Statements | Rows read by InnoDB | Read from disk | Archive size | Rows not deleted | Archived twice | Deleted, not archived |\n|---|---|---|---|---|---|---|---|---|---|---|\n%s",
+				fmt.Fprintf(&md, "\n### %s: %s\n\n| Strategy | Total | Runs | Rows per second | Statements | Rows read by InnoDB | Read from disk | Memory of the tool | Archive size | Rows not deleted | Archived twice | Deleted, not archived |\n|---|---|---|---|---|---|---|---|---|---|---|---|\n%s",
 					kind, sc.Name, table.String())
 			}
 		}
@@ -619,8 +676,8 @@ func summarizeComparison(runs []compareResult) string {
 	if mid.Kind == "archive" {
 		size, archive = fmt.Sprintf("%.0f MB", float64(mid.Bytes)/(1<<20)), fmt.Sprintf("%d | %d", twice, lost)
 	}
-	return fmt.Sprintf("%s | %d | %.0f | %d | %d | %.0f MB | %s | %d | %s", total, len(runs),
-		float64(mid.Rows)/mid.Seconds, mid.Statements, mid.RowsRead, mid.MBRead, size, left, archive)
+	return fmt.Sprintf("%s | %d | %.0f | %d | %d | %.0f MB | %.0f MB | %s | %d | %s", total, len(runs),
+		float64(mid.Rows)/mid.Seconds, mid.Statements, mid.RowsRead, mid.MBRead, mid.MemoryMB, size, left, archive)
 }
 
 // TestSplitJobs checks that split jobs select what the pt-archiver processes
