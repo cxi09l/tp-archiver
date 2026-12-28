@@ -14,8 +14,7 @@ with 1 and 2 GB, on other CI machines, and some of the answers differ.
   the fastest setup of each, it took 22 to 45% less time. Its slowest run beat
   pt-archiver's fastest every time.
 - **Four at once on spread-out rows, pt-archiver was about twice as fast** as tp-archiver
-  with four `workers`: 2.6 to 3.0 s against 4.7 to 6.2 s. Adding workers hardly helped there,
-  because they share one reader.
+  with four `workers`: 2.6 to 3.0 s against 4.7 to 6.2 s. Adding workers hardly helped there.
 - **Four tp-archiver jobs, each with its own date range and `order_by`, close that gap.** In
   a [separate test](#splitting-tp-archiver-by-date-range) with 1 GB they purged the spread-out
   rows in 3.1 s, against 3.5 s for four pt-archiver processes and 7.3 s for one job with
@@ -270,8 +269,8 @@ tables above, so the times differ from those.
 
 All 192 runs finished, and none lost, duplicated or wrongly deleted a row.
 
-- **On the date index, yes, the single reader is the bottleneck for spread-out rows.** Four
-  workers with one reader were no faster than one worker, apart from the noisy 2 GB archive.
+- **On the date index, the single reader is very likely the reason.** On spread-out rows, four
+  workers with one reader were hardly faster than one worker, apart from the noisy 2 GB archive.
   Four jobs with a reader each were 2.3 to 3.8 times as fast as four workers, comparing
   medians, and every split run beat every run with four workers. Both read the same rows
   and about the same amount from disk.
@@ -290,6 +289,7 @@ All 192 runs finished, and none lost, duplicated or wrongly deleted a row.
   Time spent reading was not measured on its own.
 - **The 2 GB machine was much noisier.** The same setup took 4.2 s in one run and 10.5 s in
   another. Differences between the two columns say nothing about memory.
+
 ## Why the date index was slower for spread-out rows
 
 A second experiment repeated the 1% purge through the date index, changing one thing at a
@@ -347,8 +347,8 @@ shuffled order.
 
 ## Limits
 
-- One table shape and one run of the benchmark for each memory size, each on its own
-  machine, on an idle server.
+- One table shape and an idle server. Each memory size had one run of the benchmark, on its
+  own machine, and 1 and 2 GB had a second one for the split jobs.
 - The server was on the same machine. With a slower network, every statement costs more,
   which should hurt setups that send one per row.
 - For spread-out rows, four pt-archiver processes were tried only on the date index, not on
