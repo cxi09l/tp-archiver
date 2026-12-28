@@ -26,6 +26,7 @@ type Job struct {
 	Format     string   `yaml:"format"`
 	ChunkSize  int      `yaml:"chunk_size"`
 	Workers    int      `yaml:"workers"`
+	Readers    int      `yaml:"readers"`
 	Sleep      Duration `yaml:"sleep"`
 	MaxLag     Duration `yaml:"max_lag"`
 	MaxRunTime Duration `yaml:"max_run_time"`
@@ -102,6 +103,9 @@ func Parse(data []byte) (*Config, error) {
 		if j.Workers == 0 {
 			j.Workers = 1
 		}
+		if j.Readers == 0 {
+			j.Readers = 1
+		}
 		if j.Source.ScanWindow == 0 && j.Source.OrderBy == "" {
 			j.Source.ScanWindow = 50000
 		}
@@ -138,9 +142,11 @@ func (c *Config) validate() error {
 		check(j.ChunkSize >= 1 && j.ChunkSize <= 50000, "chunk_size must be between 1 and 50000")
 
 		check(j.Workers >= 1 && j.Workers <= 32, "workers must be between 1 and 32")
+		check(j.Readers >= 1 && j.Readers <= 32, "readers must be between 1 and 32")
 		// Copy resumes from a saved cursor, so rows must be finished in an
 		// order in which nothing can later appear behind it.
 		check(j.Mode != "copy" || j.Workers == 1, "copy mode supports only one worker")
+		check(j.Mode != "copy" || j.Readers == 1, "copy mode supports only one reader")
 		check(j.Mode != "copy" || j.Source.OrderBy == "", "source.order_by cannot be used in copy mode")
 		check(j.Source.OrderBy == "" || j.Source.ScanWindow == 0,
 			"source.scan_window has no effect with source.order_by")

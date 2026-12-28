@@ -57,15 +57,37 @@ type Chunk struct {
 // Len returns the number of rows in the chunk.
 func (c *Chunk) Len() int { return len(c.Rows) }
 
-// Source is a database table that rows are archived from.
-type Source interface {
+// Reader reads eligible rows in chunks.
+type Reader interface {
 	// ReadChunk returns up to limit eligible rows that come after the cursor
 	// of an earlier chunk. A nil cursor starts from the beginning.
 	//
 	// A nil chunk means there is nothing left to read. A chunk with no rows
 	// means the scanned part held nothing eligible, and reading should
-	// continue from its Cursor. ReadChunk is never called concurrently.
+	// continue from its Cursor. ReadChunk is never called concurrently on the
+	// same Reader.
 	ReadChunk(ctx context.Context, cursor any, limit int) (*Chunk, error)
+}
+
+// Splitter is a Source that several readers can read at once.
+type Splitter interface {
+	Source
+	// Split divides the table into parts for one run. Each call of next returns
+	// a Reader for another part, or nil when there are no more. The limit is
+	// the one that ReadChunk will be called with.
+	//
+	// No row may be in two parts, and every row that is eligible at the first
+	// call of next must be in one. The exception is a row that changes its
+	// place in the reading order during the run.
+	//
+	// Parts may be read concurrently, and while next is running. Calls of next
+	// itself are never concurrent.
+	Split(limit int) (next func(context.Context) (Reader, error))
+}
+
+// Source is a database table that rows are archived from.
+type Source interface {
+	Reader
 	// DeleteChunk deletes the rows in the chunk and returns how many were
 	// removed. It must be safe to call concurrently for different chunks, and
 	// while ReadChunk is running.

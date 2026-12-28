@@ -40,6 +40,13 @@ func TestSelectQuery(t *testing.T) {
 			want:   "SELECT * FROM `t` WHERE `at` >= ? AND (`at` > ? OR `id` > ?) ORDER BY `at`, `id` LIMIT ?",
 			args:   []any{"2024-01-01", "2024-01-01", int64(5), 10},
 		},
+		{
+			name:   "order by, part",
+			src:    Source{cfg: Config{Table: "t", Key: "id", OrderBy: "at"}},
+			window: []any{"2024-01-01", int64(5)},
+			want:   "SELECT * FROM `t` WHERE `at` <= ? AND (`at` < ? OR `id` <= ?) ORDER BY `at`, `id` LIMIT ?",
+			args:   []any{"2024-01-01", "2024-01-01", int64(5), 10},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -99,11 +106,16 @@ func TestArchiveIntegration(t *testing.T) {
 		cfg      Config
 		keepLast bool
 		archived int64
+		readers  int
 	}{
-		{"unbounded key walk", base, false, 21},
-		{"windowed key walk", windowed, false, 21},
-		{"order by secondary index", ordered, false, 21},
-		{"highest key kept", keepLast, true, 20},
+		{"unbounded key walk", base, false, 21, 1},
+		{"windowed key walk", windowed, false, 21, 1},
+		{"order by secondary index", ordered, false, 21, 1},
+		{"highest key kept", keepLast, true, 20, 1},
+		{"unbounded key walk, 3 readers", base, false, 21, 3},
+		{"windowed key walk, 3 readers", windowed, false, 21, 3},
+		{"order by secondary index, 3 readers", ordered, false, 21, 3},
+		{"highest key kept, 3 readers", keepLast, true, 20, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -158,7 +170,7 @@ func TestArchiveIntegration(t *testing.T) {
 				t.Fatal(err)
 			}
 			r := &core.Runner{Source: s, Sink: sink, Encoder: format.Parquet{},
-				Options: core.Options{Job: "orders", Mode: core.ModeArchive, ChunkSize: 3, Workers: 3}}
+				Options: core.Options{Job: "orders", Mode: core.ModeArchive, ChunkSize: 3, Workers: 3, Readers: tc.readers}}
 			st, err := r.Run(ctx)
 			if err != nil {
 				t.Fatal(err)

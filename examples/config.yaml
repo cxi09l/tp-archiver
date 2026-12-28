@@ -26,6 +26,7 @@ jobs:
     format: parquet # parquet (default), jsonl or jsonl.gz
     chunk_size: 1000
     workers: 4 # chunks uploaded, verified and deleted at once
+    readers: 1 # parts of the table read at once; not for copy mode
     sleep: 100ms
     max_lag: 5s
     max_run_time: 1h

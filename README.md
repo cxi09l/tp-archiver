@@ -57,14 +57,15 @@ Do not run the same job twice at the same time. The Helm chart prevents this.
 ## Avoiding slow primary-key scans
 
 Walking a table by its auto-increment key is slow when the filter is on another column:
-the database reads long stretches of rows that do not match. There are three ways to
-deal with that:
+the database reads long stretches of rows that do not match. These settings
+help:
 
 | Setting | What it does | Use it when |
 |---|---|---|
 | `source.order_by` | Walks an index on the filter column, so only rows in the matching range are read. Rows are still deleted by key. | The filter column is indexed, never NULL, and **grows with the key**, like `created_at` in an append-only table. |
 | `source.scan_window` | Limits how many keys one query may scan (default 50000). This is what happens without `order_by`. | The matching rows are spread over the table, or there is no such index. |
-| `workers` | Uploads, verifies and deletes several chunks at once. | Storage or deleting is the slow part. All workers share one reader, so it does not speed up reading. |
+| `workers` | Uploads, verifies and deletes several chunks at once. | Storage or deleting is the slow part. It does not speed up reading. |
+| `readers` | Reads several parts of the table at once (default 1), with or without `order_by`. | Reading is the slow part and the server has CPU, disk and memory to spare. |
 
 **`order_by` can also make a job much slower.** When the matching rows are spread over the
 table, as with `updated_at`, each one costs a separate jump into the table. Finding the
@@ -90,8 +91,13 @@ archived with pt-archiver.
 
 Limits that keep these safe:
 
-- `copy` mode allows neither `order_by` nor more than one worker, because it resumes
-  from a saved position and could otherwise skip rows.
+- `copy` mode allows neither `order_by` nor more than one worker or reader, because it
+  resumes from a saved position and could otherwise skip rows.
+- With several `readers`, a run ends at the row that was last when it started. Rows added
+  after it wait for the next run. `sleep` applies to each reader, so the total load is
+  higher with the same setting. The number may change between runs.
+- With several `readers`, parts of the table end at key or date positions, so some archive
+  files hold fewer rows than `chunk_size`.
 - Each worker adds delete load. Set `max_lag` so that the job pauses when a replica
   falls behind.
 - MySQL before 8.0 and MariaDB before 10.3 can reuse an auto-increment value after a

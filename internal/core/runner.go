@@ -22,7 +22,10 @@ type Options struct {
 	// Workers is how many chunks are written, verified and deleted at once.
 	// Zero means one. Copy mode allows only one.
 	Workers int
-	// Sleep is the pause between reading chunks.
+	// Readers is how many parts of the table are read at once. Zero means one.
+	// More than one needs a Splitter, and is not allowed in copy mode.
+	Readers int
+	// Sleep is the pause each reader makes between chunks.
 	Sleep time.Duration
 	// MaxLag stops new chunks from starting while replication lag is above
 	// it. Zero disables.
@@ -34,8 +37,8 @@ type Options struct {
 	Logger *slog.Logger
 }
 
-// Runner moves rows from a Source to a Sink in chunks. One goroutine reads,
-// and a pool of workers processes the chunks.
+// Runner moves rows from a Source to a Sink in chunks. One or more readers
+// read, and a pool of workers processes the chunks.
 //
 // For every chunk a worker writes the data, reads it back to verify the
 // checksum, writes a manifest, saves the checkpoint, and only then deletes the
@@ -73,6 +76,14 @@ func (r *Runner) Run(ctx context.Context) (State, error) {
 		// Chunks finish out of order, so the resume cursor could skip one.
 		return r.st, errors.New("copy mode supports only one worker")
 	}
+	if o.Mode == ModeCopy && o.Readers > 1 {
+		// One cursor cannot describe how far several readers have got.
+		return r.st, errors.New("copy mode supports only one reader")
+	}
+	split, ok := r.Source.(Splitter)
+	if o.Readers > 1 && !ok {
+		return r.st, errors.New("this source supports only one reader")
+	}
 	if o.Mode != ModePurge && (r.Sink == nil || r.Encoder == nil) {
 		return r.st, fmt.Errorf("mode %q needs a sink and an encoder", o.Mode)
 	}
@@ -97,8 +108,17 @@ func (r *Runner) Run(ctx context.Context) (State, error) {
 
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(max(1, o.Workers))
-	status, err := r.loop(gctx, g, start)
-	// A worker's error cancels gctx, so it is the cause of any loop error.
+	submit := func(seq int, chunk *Chunk) {
+		g.Go(func() error { return r.process(gctx, seq, chunk) })
+	}
+	var status string
+	var err error
+	if o.Readers > 1 {
+		status, err = r.readParts(gctx, split, submit, start)
+	} else {
+		status, err = r.loop(gctx, r.Source, submit, start)
+	}
+	// A worker's error cancels gctx, so it is the cause of any reader's error.
 	if werr := g.Wait(); werr != nil {
 		err = werr
 	}
@@ -129,8 +149,45 @@ func (r *Runner) save(ctx context.Context) error {
 	return nil
 }
 
-// loop reads chunks and hands them to the workers in g.
-func (r *Runner) loop(ctx context.Context, g *errgroup.Group, start time.Time) (string, error) {
+// readParts runs several readers, each taking the next part of the table when
+// it has finished one. An error stops the other readers, but not the workers:
+// they finish the chunks they were given.
+func (r *Runner) readParts(ctx context.Context, src Splitter, submit func(int, *Chunk), start time.Time) (string, error) {
+	var mu sync.Mutex // guards next and status
+	next := src.Split(r.Options.ChunkSize)
+	status := StatusCompleted
+	g, ctx := errgroup.WithContext(ctx)
+	for range r.Options.Readers {
+		g.Go(func() error {
+			for {
+				mu.Lock()
+				part, err := next(ctx)
+				mu.Unlock()
+				if err != nil {
+					return fmt.Errorf("split table: %w", err)
+				}
+				if part == nil {
+					return nil
+				}
+				got, err := r.loop(ctx, part, submit, start)
+				if err != nil {
+					return err
+				}
+				if got != StatusCompleted {
+					mu.Lock()
+					status = got
+					mu.Unlock()
+					return nil
+				}
+			}
+		})
+	}
+	err := g.Wait()
+	return status, err
+}
+
+// loop reads chunks from src until it is empty and submits them to the workers.
+func (r *Runner) loop(ctx context.Context, src Reader, submit func(int, *Chunk), start time.Time) (string, error) {
 	o := r.Options
 
 	// Archive and purge remove what they process, so every run rescans from
@@ -163,7 +220,7 @@ func (r *Runner) loop(ctx context.Context, g *errgroup.Group, start time.Time) (
 			}
 		}
 
-		chunk, err := r.Source.ReadChunk(ctx, cursor, o.ChunkSize)
+		chunk, err := src.ReadChunk(ctx, cursor, o.ChunkSize)
 		if err != nil {
 			return "", fmt.Errorf("read chunk: %w", err)
 		}
@@ -173,14 +230,16 @@ func (r *Runner) loop(ctx context.Context, g *errgroup.Group, start time.Time) (
 		cursor = chunk.Cursor
 		if chunk.Len() > 0 {
 			if o.DryRun {
+				r.mu.Lock()
 				r.st.RunRows += int64(chunk.Len())
+				r.mu.Unlock()
 				r.log.Info("dry run: would process chunk", "rows", chunk.Len())
 			} else {
 				r.mu.Lock()
 				seq := r.st.NextSeq
 				r.st.NextSeq++
 				r.mu.Unlock()
-				g.Go(func() error { return r.process(ctx, seq, chunk) })
+				submit(seq, chunk)
 			}
 		}
 		if err := sleep(ctx, o.Sleep); err != nil {
@@ -209,6 +268,9 @@ func (r *Runner) process(ctx context.Context, seq int, chunk *Chunk) error {
 		st.Rows += n
 		st.RunRows += n
 		st.Cursor = chunk.Cursor
+		if r.Options.Readers > 1 {
+			st.Cursor = nil // other parts may have unread rows before it
+		}
 	})
 	if err != nil {
 		return err

@@ -42,6 +42,7 @@ type compareStrategy struct {
 	// Workers is tp-archiver's setting. pt-archiver has no such option, so
 	// for it this is a number of processes, each with its own date range.
 	Workers int
+	Readers int // tp-archiver only; zero leaves the setting out
 }
 
 // The manual says that --bulk-delete implies --commit-each. Without the
@@ -66,6 +67,8 @@ var compareStrategies = map[string][]compareStrategy{
 		{Name: "tp-archiver, 4 workers", Workers: 4},
 		{Name: "tp-archiver, date index", ByDate: true, Workers: 1},
 		{Name: "tp-archiver, date index, 4 workers", ByDate: true, Workers: 4},
+		{Name: "tp-archiver, 4 workers, 4 readers", Workers: 4, Readers: 4},
+		{Name: "tp-archiver, date index, 4 workers, 4 readers", ByDate: true, Workers: 4, Readers: 4},
 	},
 	"archive": {
 		{Name: "pt-archiver, default options", PT: []string{}, Workers: 1},
@@ -78,6 +81,8 @@ var compareStrategies = map[string][]compareStrategy{
 		{Name: "tp-archiver, JSON lines, 4 workers", Format: "jsonl", Workers: 4},
 		{Name: "tp-archiver, JSON lines, date index", Format: "jsonl", ByDate: true, Workers: 1},
 		{Name: "tp-archiver, JSON lines, date index, 4 workers", Format: "jsonl", ByDate: true, Workers: 4},
+		{Name: "tp-archiver, JSON lines, 4 workers, 4 readers", Format: "jsonl", Workers: 4, Readers: 4},
+		{Name: "tp-archiver, JSON lines, date index, 4 workers, 4 readers", Format: "jsonl", ByDate: true, Workers: 4, Readers: 4},
 	},
 }
 
@@ -265,6 +270,9 @@ func (c *comparison) config(kind string, sc benchScenario, st compareStrategy, w
 	}
 	if kind == "archive" {
 		s += fmt.Sprintf("    format: %s\n    sink:\n      driver: local\n      path: %q\n", st.Format, dir)
+	}
+	if st.Readers > 0 {
+		s += fmt.Sprintf("    readers: %d\n", st.Readers)
 	}
 	return s
 }

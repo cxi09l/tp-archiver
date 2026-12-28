@@ -23,7 +23,8 @@ const (
 type State struct {
 	Job    string `json:"job"`
 	Status string `json:"status"`
-	// Cursor is where the source had read up to. Only copy mode resumes from it.
+	// Cursor is where the source had read up to. Only copy mode resumes from
+	// it. Runs with several readers leave it empty.
 	Cursor any `json:"cursor"`
 	// NextSeq is the sequence number of the next chunk to write.
 	NextSeq int `json:"next_seq"`
