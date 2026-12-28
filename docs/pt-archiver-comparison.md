@@ -163,13 +163,38 @@ the real command (30 to 33 s against 25 s), so compare the rows only with each o
   removal of deleted rows. The reader itself hardly reads more. Why the pages leave memory
   so early was not measured.
 - **It depends on memory.** With 1 GB, enough for the 700 MB or so that this job touches,
-  the extra reads are gone and reading while deleting is the faster way. Sizes in between
-  were not tested.
+  the extra reads are gone and reading while deleting is the faster way. The
+  [sizes in between](#how-much-memory-is-enough) were tested separately.
 - **It is not the only trigger.** pt-archiver does one thing at a time, and one of its
   three runs was hit as well.
 
 To avoid it, leave `order_by` out when the matching rows are spread out. That is the
 default, and it purged the same rows in 9.6 s.
+
+### How much memory is enough
+
+A third experiment ran the same purge at eight buffer pool sizes, three times each and in
+shuffled order.
+
+| Buffer pool | Read while deleting: time | Read | In turn: time | Read |
+|---|---|---|---|---|
+| 128 MB | 22.4 to 22.9 s | 2141 to 2208 MB | 20.9 to 21.7 s | 1224 to 1379 MB |
+| 256 MB | 13.4 to 14.2 s | 891 to 940 MB | 15.2 to 16.2 s | 867 to 942 MB |
+| 384 MB | 11.4 to 12.2 s | 796 to 860 MB | 13.1 to 14.0 s | 801 to 870 MB |
+| 512 MB | 10.5 to 10.9 s | 806 to 809 MB | 11.5 to 11.9 s | 746 to 748 MB |
+| 640 MB | 8.1 to 8.3 s | 711 to 713 MB | 10.1 to 10.2 s | 713 to 714 MB |
+| 768 MB | 7.3 to 8.2 s | 699 to 761 MB | 8.9 to 9.4 s | 760 to 761 MB |
+| 896 MB | 7.1 to 7.2 s | 699 to 760 MB | 8.3 to 8.9 s | 699 to 760 MB |
+| 1024 MB | 7.2 to 7.4 s | 760 MB | 8.2 to 8.9 s | 699 MB |
+
+- **The slowdown ends somewhere between 128 and 256 MB.** From 256 MB up, reading while
+  deleting was faster in every run, by 9 to 19% on average. The real tp-archiver command
+  was within about 3% of it at every size, on average.
+- **The extra reads at 128 MB came back, the lost time mostly did not.** Reading while
+  deleting took about 1 s longer here, against about 10 s in the experiment above. Why is
+  not known; the two ran on different CI machines.
+- **This is not a rule for other tables.** One table, one share of matching rows, one chunk
+  size and one worker were tested.
 
 ## Limits
 
