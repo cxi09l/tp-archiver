@@ -1,18 +1,13 @@
 name: Benchmark
 
-# Takes up to two hours of runner time, so it runs only by hand or when the
-# benchmark itself changes.
+# Takes about 35 minutes of runner time, so it runs only by hand. The results
+# are recorded in docs/benchmarks.md.
 on:
   workflow_dispatch:
     inputs:
       rows:
         description: Rows in the test table
         default: "5000000"
-  push:
-    branches: [bench/scan-strategies]
-    paths:
-      - internal/source/mysql/bench_test.go
-      - .github/workflows/benchmark.yml
 
 permissions:
   contents: read

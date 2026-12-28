@@ -401,7 +401,7 @@ func (b *bench) report() {
 		return
 	}
 	var md strings.Builder
-	fmt.Fprintf(&md, "%s\n\nTotals are medians, with the fastest and slowest run in brackets. Every run starts with a cold buffer pool and is stopped after %.0f s.\n",
+	fmt.Fprintf(&md, "%s\n\nTotals are medians, with the fastest and slowest run in brackets. Slowest read covers all runs; the columns after it are from the median run. Every run starts with a cold buffer pool and is stopped after %.0f s.\n",
 		b.info, benchLimit.Seconds())
 	for _, kind := range []string{"read", "purge"} {
 		if kind == "purge" {
@@ -455,7 +455,8 @@ func summarize(runs []benchResult) string {
 	}
 	slowest := "not measured"
 	if mid.Kind == "read" {
-		slowest = fmt.Sprintf("%.2f s", mid.Slowest)
+		longest := slices.MaxFunc(runs, func(x, y benchResult) int { return cmp.Compare(x.Slowest, y.Slowest) })
+		slowest = fmt.Sprintf("%.2f s", longest.Slowest)
 	}
 	return fmt.Sprintf("%s | %d | %s | %d | %.0f MB | %d", total, len(runs), slowest, mid.RowsRead, mid.MBRead, mid.Sorted)
 }

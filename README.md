@@ -62,9 +62,29 @@ deal with that:
 
 | Setting | What it does | Use it when |
 |---|---|---|
-| `source.order_by` | Walks an index on the filter column, so only matching rows are read. Rows are still deleted by key. | The filter column is indexed and never NULL. This is the fastest option. |
-| `source.scan_window` | Limits how many keys one query may scan (default 50000). | There is no such index. |
+| `source.order_by` | Walks an index on the filter column, so only rows in the matching range are read. Rows are still deleted by key. | The filter column is indexed, never NULL, and **grows with the key**, like `created_at` in an append-only table. |
+| `source.scan_window` | Limits how many keys one query may scan (default 50000). This is what happens without `order_by`. | The matching rows are spread over the table, or there is no such index. |
 | `workers` | Uploads, verifies and deletes several chunks at once. | Storage is the slow part. |
+
+**`order_by` can also make a job much slower.** When the matching rows are spread over the
+table, as with `updated_at`, each one costs a separate jump into the table. Finding the
+eligible rows in a 5-million-row table larger than MySQL's memory took:
+
+| Matching rows | Default key walk | `order_by` |
+|---|---|---|
+| Oldest 10%, stored together | 4.1 s | **1.1 s** |
+| 0.1%, spread out | 3.8 s | **0.8 s** |
+| 1%, spread out | **3.8 s** | 7.3 s |
+| 10%, spread out | **3.8 s** | 71.9 s |
+
+So for spread-out rows, use `order_by` only when a very small share matches. These are
+read times. In whole purges, `order_by` took 12.1 s against 18.6 s for the oldest 10%, and
+20.6 s against 10.0 s for 1% spread out.
+
+Other conditions in `where` are checked row by row. With `order_by`, old rows that fail
+them are read again on every run.
+
+See [docs/benchmarks.md](docs/benchmarks.md) for the method and its limits.
 
 Limits that keep these safe:
 
