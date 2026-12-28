@@ -5,6 +5,27 @@ on the same MySQL table?
 
 ## Conclusions
 
+The first comparison gave MySQL 128 MB of memory for a 1.4 GB table. It was then repeated
+with 1 and 2 GB, on other CI machines, and some of the answers differ.
+
+**With 1 or 2 GB of memory** ([results](#with-more-memory)):
+
+- **One against one, tp-archiver was faster in all four jobs.** Comparing the medians of
+  the fastest setup of each, it took 22 to 45% less time. Its slowest run beat
+  pt-archiver's fastest every time.
+- **Four at once on spread-out rows, pt-archiver was about twice as fast:** 2.6 to 3.0 s
+  against 4.7 to 6.2 s. The likely reason, not tested separately, is that each pt-archiver
+  process reads its own date range, while tp-archiver's `workers` share one reader. Adding
+  workers hardly helped there.
+- **Four at once on old rows stored together, tp-archiver was slightly faster,** by 8 to
+  15% comparing medians. In one of the four comparisons the ranges of the runs overlap.
+- **On the date index with spread-out rows, it depends on how many run at once.** One
+  against one, tp-archiver took 12 to 23% less time than pt-archiver. With four at once it
+  took about three times as long. Leaving `order_by` out was the fastest way to run
+  tp-archiver there.
+
+**With 128 MB of memory:**
+
 - **When pt-archiver is tuned, the two are close.** Comparing the fastest setup of each,
   one tp-archiver worker took 15 to 29% less time than one pt-archiver process. Part of
   that is concurrency: one worker reads ahead on a second connection, while one process
@@ -42,11 +63,15 @@ on the same MySQL table?
 
 ## Tuning pt-archiver
 
+The times here are from the runs with 128 MB.
+
 - Set `--limit` and `--commit-each`. The defaults are one row per query and per commit.
 - For old rows stored together, add `--bulk-delete`, and `i=` with the date index. These
   cut the purge from 70.3 s to 21.0 s and then to 15.1 s.
 - For spread-out rows, `--bulk-delete` did not help (16.0 s against 13.2 s), because each
-  bulk delete scans the chunk's whole key range again.
+  bulk delete scans the chunk's whole key range again. With 1 or 2 GB, `--bulk-delete` with
+  `i=` was as fast as deleting row by row, and splitting it over four processes by date
+  range was more than three times as fast.
 - Give `--commit-each` together with `--bulk-delete`. The manual says that the second
   implies the first, but without it 3.7.2 sent an extra statement for every row. In a trial
   on 200,000 rows, adding it cut a purge from 3.7 s to 0.7 s. This is a
@@ -57,8 +82,8 @@ on the same MySQL table?
 
 - MySQL 8.4.13 on a GitHub Actions runner with 4 CPUs, 28 December 2026.
 - The table, the cold start before every run and the server settings are those of the
-  [scan benchmarks](benchmarks.md): 5,000,000 rows, 1,223 MB, a 128 MB buffer pool and no
-  binary log. Connections are not encrypted.
+  [scan benchmarks](benchmarks.md): 5,000,000 rows, 1,223 MB, a 128 MB buffer pool unless
+  stated otherwise, and no binary log. Connections are not encrypted.
 - pt-archiver is the unmodified program from the `percona/percona-toolkit:3.7.2` image.
   Both tools run in that container and are started in the same way.
 - Every pt-archiver run, including "default options", also has `--no-version-check`,
@@ -141,6 +166,57 @@ The default pt-archiver run had deleted every row when it was stopped, but had n
 
 The payload in the test table compresses well, so the Parquet sizes are not typical.
 
+### With more memory
+
+The same comparison with a buffer pool of 1 GB and of 2 GB. 1 GB holds what the date index
+setups read (240 to 750 MB), but not the whole table, which the other setups walk. 2 GB
+holds the table and its indexes. Each size ran on its own machine, so compare the tools
+within a column. pt-archiver's default options were left out.
+All 216 runs finished, and none lost, duplicated or wrongly deleted a row.
+
+| Job and setup | 1 GB | 2 GB |
+|---|---|---|
+| **Purge, oldest 10%** | | |
+| pt-archiver, 1000 rows per commit | 56.8 s (56.7 to 58.5) | 50.8 s (50.2 to 51.0) |
+| pt-archiver, bulk delete | 16.9 s (16.6 to 16.9) | 11.8 s (11.7 to 12.0) |
+| pt-archiver, bulk delete, keys only | 16.5 s (16.1 to 17.2) | 11.5 s (11.4 to 11.6) |
+| pt-archiver, bulk delete, date index | 9.3 s (8.8 to 10.0) | 9.0 s (8.1 to 9.1) |
+| pt-archiver, bulk delete, date index, 4 processes | 4.3 s (4.0 to 5.1) | 4.0 s (3.8 to 4.1) |
+| tp-archiver, default options | 11.3 s (11.1 to 11.3) | 10.4 s (10.1 to 10.5) |
+| tp-archiver, 4 workers | 9.5 s (8.9 to 9.5) | 8.6 s (8.6 to 8.6) |
+| tp-archiver, date index | 6.4 s (6.4 to 6.9) | 6.6 s (5.8 to 6.8) |
+| tp-archiver, date index, 4 workers | 3.7 s (3.4 to 3.7) | 3.7 s (3.4 to 3.7) |
+| **Purge, 1% spread out** | | |
+| pt-archiver, 1000 rows per commit | 10.6 s (10.0 to 10.8) | 8.8 s (8.4 to 9.0) |
+| pt-archiver, bulk delete | 13.0 s (11.5 to 14.6) | 10.1 s (9.8 to 10.3) |
+| pt-archiver, bulk delete, keys only | 12.1 s (11.4 to 12.2) | 9.8 s (9.1 to 10.2) |
+| pt-archiver, bulk delete, date index | 10.2 s (10.0 to 10.5) | 8.5 s (8.4 to 8.8) |
+| pt-archiver, bulk delete, date index, 4 processes | 2.7 s (2.6 to 2.9) | 2.6 s (2.6 to 2.8) |
+| tp-archiver, default options | 6.1 s (6.0 to 6.7) | 4.8 s (4.6 to 5.1) |
+| tp-archiver, 4 workers | 6.1 s (6.1 to 6.5) | 4.7 s (4.7 to 4.9) |
+| tp-archiver, date index | 9.0 s (8.7 to 9.3) | 6.9 s (6.9 to 7.1) |
+| tp-archiver, date index, 4 workers | 8.4 s (8.2 to 10.7) | 7.0 s (6.9 to 7.0) |
+| **Archive, oldest 10%** | | |
+| pt-archiver, 1000 rows per commit | 61.4 s (60.9 to 61.5) | 54.6 s (53.8 to 54.7) |
+| pt-archiver, bulk delete | 18.8 s (18.5 to 18.9) | 13.5 s (13.5 to 13.6) |
+| pt-archiver, bulk delete, date index | 10.8 s (10.5 to 11.1) | 10.7 s (10.4 to 10.9) |
+| pt-archiver, bulk delete, date index, 4 processes | 5.3 s (5.0 to 5.7) | 4.9 s (4.9 to 5.0) |
+| tp-archiver, default options (Parquet) | 12.8 s (12.7 to 14.6) | 12.6 s (12.2 to 13.3) |
+| tp-archiver, JSON lines | 13.8 s (12.7 to 15.6) | 12.5 s (12.2 to 13.0) |
+| tp-archiver, JSON lines, 4 workers | 10.0 s (9.3 to 10.5) | 9.2 s (8.3 to 9.6) |
+| tp-archiver, JSON lines, date index | 8.1 s (8.0 to 8.2) | 8.4 s (8.0 to 8.6) |
+| tp-archiver, JSON lines, date index, 4 workers | 4.6 s (4.3 to 5.0) | 4.5 s (4.4 to 4.8) |
+| **Archive, 1% spread out** | | |
+| pt-archiver, 1000 rows per commit | 11.1 s (11.0 to 11.2) | 9.3 s (9.3 to 9.4) |
+| pt-archiver, bulk delete | 12.3 s (12.1 to 14.2) | 9.9 s (9.8 to 10.3) |
+| pt-archiver, bulk delete, date index | 10.6 s (10.0 to 11.0) | 8.6 s (8.5 to 8.8) |
+| pt-archiver, bulk delete, date index, 4 processes | 3.0 s (2.9 to 3.2) | 2.7 s (2.5 to 2.7) |
+| tp-archiver, default options (Parquet) | 6.2 s (6.1 to 6.4) | 4.8 s (4.7 to 4.8) |
+| tp-archiver, JSON lines | 6.4 s (6.1 to 6.7) | 4.8 s (4.7 to 4.8) |
+| tp-archiver, JSON lines, 4 workers | 6.2 s (6.1 to 6.2) | 4.8 s (4.6 to 4.8) |
+| tp-archiver, JSON lines, date index | 8.1 s (8.0 to 8.2) | 7.1 s (6.9 to 7.2) |
+| tp-archiver, JSON lines, date index, 4 workers | 8.6 s (8.2 to 8.8) | 7.0 s (6.8 to 7.0) |
+
 ## Why the date index was slower for spread-out rows
 
 A second experiment repeated the 1% purge through the date index, changing one thing at a
@@ -198,7 +274,8 @@ shuffled order.
 
 ## Limits
 
-- One machine, one table shape and one run of the benchmark, on an idle server.
+- One table shape and one run of the benchmark for each memory size, each on its own
+  machine, on an idle server.
 - The server was on the same machine. With a slower network, every statement costs more,
   which should hurt setups that send one per row.
 - For spread-out rows, four pt-archiver processes were tried only on the date index, not on
@@ -206,5 +283,5 @@ shuffled order.
 - Only one chunk size was tried. Larger chunks may favour either tool.
 - Crashes, replication lag, uploads to S3 and archiving into another table were not tested.
 - This project is ours, not Percona's. To repeat the measurements, start the **Benchmark
-  against pt-archiver** workflow by hand. It takes about 2 hours and 20 minutes, and leaves
-  the raw results and pt-archiver's exact commands as an artifact.
+  against pt-archiver** workflow by hand and choose the `memory` size. With 128 MB and every
+  setup it takes about 2 hours and 20 minutes. It leaves the raw results and pt-archiver's exact commands as an artifact.

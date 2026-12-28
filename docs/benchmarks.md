@@ -104,8 +104,10 @@ or hurts there.
 
 - One machine, one table shape and one run of the benchmark. The break-even point moves
   with disk speed, row size and memory.
-- A table that fits in the buffer pool was not measured. Spread-out rows should cost much
-  less there.
+- A table that fits in the buffer pool was not measured here. The
+  [comparison with pt-archiver](pt-archiver-comparison.md#with-more-memory) includes whole
+  purges with 2 GB: `order_by` cost less than with 128 MB, but was still slower than the
+  key walk for 1% spread out.
 - `where` was a single range on the date column. Other conditions are checked row by row,
   so `order_by` also reads the rows in the range that fail them, again on every run.
 - Purges were measured for two of the four cases.

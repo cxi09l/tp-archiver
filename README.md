@@ -64,7 +64,7 @@ deal with that:
 |---|---|---|
 | `source.order_by` | Walks an index on the filter column, so only rows in the matching range are read. Rows are still deleted by key. | The filter column is indexed, never NULL, and **grows with the key**, like `created_at` in an append-only table. |
 | `source.scan_window` | Limits how many keys one query may scan (default 50000). This is what happens without `order_by`. | The matching rows are spread over the table, or there is no such index. |
-| `workers` | Uploads, verifies and deletes several chunks at once. | Storage is the slow part. |
+| `workers` | Uploads, verifies and deletes several chunks at once. | Storage or deleting is the slow part. All workers share one reader, so it does not speed up reading. |
 
 **`order_by` can also make a job much slower.** When the matching rows are spread over the
 table, as with `updated_at`, each one costs a separate jump into the table. Finding the
