@@ -145,11 +145,12 @@ func (b *bench) scan(q string, dest ...any) {
 	}
 }
 
-// status reads one numeric server counter.
+// status reads one numeric server counter. The table global_status leaves out
+// the Com_ counters.
 func (b *bench) status(name string) int64 {
 	b.Helper()
 	var v int64
-	b.scan("SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = '"+name+"'", &v)
+	b.scan("SHOW GLOBAL STATUS WHERE Variable_name = '"+name+"'", new(string), &v)
 	return v
 }
 
