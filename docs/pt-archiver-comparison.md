@@ -15,8 +15,9 @@ on the same MySQL table?
 - **pt-archiver was faster at walking the date index for spread-out rows,** in all four
   comparisons: 20.7 s against 25.4 s for a purge and 21.5 s against 24.9 s for an archive,
   and with four at once 16.6 s against 21.4 s and 16.5 s against 21.5 s. With one worker,
-  tp-archiver read about twice as much from disk. The cause was not investigated. Both
-  tools have a faster setup for this job.
+  tp-archiver read about twice as much from disk, because it
+  [reads while it deletes](#why-the-date-index-was-slower-for-spread-out-rows). Both tools
+  have a faster setup for this job.
 - **With default options the gap is large:** 20.2 s against 273.7 s for the oldest 10%.
   pt-archiver deletes and commits one row at a time unless told otherwise.
 - **Both were correct.** In all 118 runs, no row was lost, archived twice, or deleted
@@ -139,6 +140,36 @@ The default pt-archiver run had deleted every row when it was stopped, but had n
 | tp-archiver, JSON lines, date index, 4 workers | 21.5 s (21.4 to 21.7) | 326 | 2176 MB | 15 MB |
 
 The payload in the test table compresses well, so the Parquet sizes are not typical.
+
+## Why the date index was slower for spread-out rows
+
+A second experiment repeated the 1% purge through the date index, changing one thing at a
+time, with three runs each. It ran tp-archiver's code inside a test, which was slower than
+the real command (30 to 33 s against 25 s), so compare the rows only with each other.
+
+| Variant | Time, all runs | Read from disk, all runs |
+|---|---|---|
+| Read the next chunk while deleting (tp-archiver) | 30.1, 32.9, 33.2 s | 2594 to 2615 MB |
+| Read and delete in turn | 20.2, 20.2, 26.0 s | 1201 to 1669 MB |
+| Read while deleting, by date range instead of by key | 33.1, 33.8, 35.2 s | 2621 to 2724 MB |
+| Read while deleting, reader at READ UNCOMMITTED | 30.2, 32.5, 33.9 s | 2573 to 2615 MB |
+| Read while deleting, 1 GB buffer pool | 8.3, 8.8, 8.8 s | 700 to 759 MB |
+| Read and delete in turn, 1 GB buffer pool | 10.8, 11.7, 11.7 s | 700 to 759 MB |
+| pt-archiver, bulk delete | 19.8, 20.3, 31.2 s | 1098 to 2026 MB |
+
+- **Reading during the delete triggers it.** The way rows are deleted and the reader's
+  snapshot make no real difference.
+- **The extra reads are pages being loaded again,** by the delete and by MySQL's background
+  removal of deleted rows. The reader itself hardly reads more. Why the pages leave memory
+  so early was not measured.
+- **It depends on memory.** With 1 GB, enough for the 700 MB or so that this job touches,
+  the extra reads are gone and reading while deleting is the faster way. Sizes in between
+  were not tested.
+- **It is not the only trigger.** pt-archiver does one thing at a time, and one of its
+  three runs was hit as well.
+
+To avoid it, leave `order_by` out when the matching rows are spread out. That is the
+default, and it purged the same rows in 9.6 s.
 
 ## Limits
 
