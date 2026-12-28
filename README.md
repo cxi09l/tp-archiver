@@ -98,6 +98,8 @@ Limits that keep these safe:
   higher with the same setting. The number may change between runs.
 - With several `readers`, parts of the table end at key or date positions, so some archive
   files hold fewer rows than `chunk_size`.
+- If a row's `order_by` value changes during a run, the row can be archived twice or left
+  for the next run, with any number of readers.
 - Each worker adds delete load. Set `max_lag` so that the job pauses when a replica
   falls behind.
 - MySQL before 8.0 and MariaDB before 10.3 can reuse an auto-increment value after a
