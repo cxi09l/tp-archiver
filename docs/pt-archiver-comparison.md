@@ -13,16 +13,19 @@ with 1 and 2 GB, on other CI machines, and some of the answers differ.
 - **One against one, tp-archiver was faster in all four jobs.** Comparing the medians of
   the fastest setup of each, it took 22 to 45% less time. Its slowest run beat
   pt-archiver's fastest every time.
-- **Four at once on spread-out rows, pt-archiver was about twice as fast:** 2.6 to 3.0 s
-  against 4.7 to 6.2 s. The likely reason, not tested separately, is that each pt-archiver
-  process reads its own date range, while tp-archiver's `workers` share one reader. Adding
-  workers hardly helped there.
+- **Four at once on spread-out rows, pt-archiver was about twice as fast** as tp-archiver
+  with four `workers`: 2.6 to 3.0 s against 4.7 to 6.2 s. Adding workers hardly helped there.
+- **Four tp-archiver jobs, each with its own date range and `order_by`, close that gap.** In
+  a [separate test](#splitting-tp-archiver-by-date-range) with 1 GB they purged the spread-out
+  rows in 3.1 s, against 3.5 s for four pt-archiver processes and 7.3 s for one job with
+  four workers. With 2 GB they were at least level with pt-archiver. Without `order_by`,
+  splitting by date did not help.
 - **Four at once on old rows stored together, tp-archiver was slightly faster,** by 8 to
   15% comparing medians. In one of the four comparisons the ranges of the runs overlap.
 - **On the date index with spread-out rows, it depends on how many run at once.** One
   against one, tp-archiver took 12 to 23% less time than pt-archiver. With four at once it
-  took about three times as long. Leaving `order_by` out was the fastest way to run
-  tp-archiver there.
+  took about three times as long, unless it was split into four jobs. For a single job,
+  leaving `order_by` out was the fastest way to run tp-archiver there.
 
 **With 128 MB of memory:**
 
@@ -217,6 +220,76 @@ All 216 runs finished, and none lost, duplicated or wrongly deleted a row.
 | tp-archiver, JSON lines, date index | 8.1 s (8.0 to 8.2) | 7.1 s (6.9 to 7.2) |
 | tp-archiver, JSON lines, date index, 4 workers | 8.6 s (8.2 to 8.8) | 7.0 s (6.8 to 7.0) |
 
+## Splitting tp-archiver by date range
+
+Is tp-archiver's single reader the reason that it was about half as fast as four
+pt-archiver processes on spread-out rows? To find out, four `tp-archiver run` commands with
+one worker each were started at once, on the same four date ranges as the pt-archiver
+processes. Everything in a column ran on one machine. These are not the machines of the
+tables above, so the times differ from those.
+
+| Job and setup | 1 GB | 2 GB |
+|---|---|---|
+| **Purge, 1% spread out** | | |
+| pt-archiver, bulk delete, date index | 9.2 s (9.2 to 9.5) | 12.1 s (11.8 to 15.0) |
+| pt-archiver, bulk delete, date index, 4 processes | 3.5 s (3.5 to 3.6) | 4.0 s (3.1 to 5.1) |
+| tp-archiver, date index | 7.5 s (7.3 to 7.6) | 9.9 s (8.9 to 10.9) |
+| tp-archiver, date index, 4 workers | 7.3 s (7.3 to 7.5) | 10.8 s (8.8 to 11.2) |
+| tp-archiver, date index, 4 split jobs | 3.1 s (3.1 to 3.1) | 2.8 s (2.7 to 3.6) |
+| tp-archiver, default options | 6.3 s (6.2 to 6.3) | 5.7 s (4.7 to 9.5) |
+| tp-archiver, 4 workers | 6.5 s (6.3 to 6.8) | 5.4 s (4.9 to 5.4) |
+| tp-archiver, 4 split jobs | 7.0 s (6.9 to 7.0) | 5.4 s (5.1 to 6.6) |
+| **Archive, 1% spread out** | | |
+| pt-archiver, bulk delete, date index | 9.4 s (9.3 to 9.7) | 12.2 s (11.7 to 13.6) |
+| pt-archiver, bulk delete, date index, 4 processes | 3.6 s (3.5 to 3.6) | 7.0 s (4.2 to 10.5) |
+| tp-archiver, JSON lines, date index | 7.6 s (7.3 to 7.6) | 12.1 s (9.9 to 12.7) |
+| tp-archiver, JSON lines, date index, 4 workers | 7.4 s (7.4 to 7.5) | 9.9 s (9.8 to 16.4) |
+| tp-archiver, JSON lines, date index, 4 split jobs | 3.1 s (3.1 to 3.2) | 3.4 s (3.0 to 5.1) |
+| tp-archiver, JSON lines | 5.8 s (5.8 to 5.9) | 7.5 s (7.3 to 7.9) |
+| tp-archiver, JSON lines, 4 workers | 5.9 s (5.9 to 5.9) | 5.7 s (5.1 to 5.8) |
+| tp-archiver, JSON lines, 4 split jobs | 6.5 s (6.5 to 6.7) | 6.2 s (5.7 to 6.8) |
+| **Purge, oldest 10%** | | |
+| pt-archiver, bulk delete, date index | 12.5 s (12.2 to 12.6) | 15.2 s (12.8 to 19.7) |
+| pt-archiver, bulk delete, date index, 4 processes | 6.7 s (6.7 to 6.8) | 5.8 s (5.4 to 8.3) |
+| tp-archiver, date index | 8.9 s (8.8 to 8.9) | 10.9 s (10.9 to 20.1) |
+| tp-archiver, date index, 4 workers | 5.4 s (5.4 to 5.8) | 6.5 s (5.6 to 7.9) |
+| tp-archiver, date index, 4 split jobs | 5.0 s (5.0 to 5.4) | 5.6 s (5.4 to 8.1) |
+| tp-archiver, default options | 13.5 s (13.4 to 13.5) | 13.8 s (13.7 to 15.8) |
+| tp-archiver, 4 workers | 11.2 s (11.1 to 11.4) | 11.7 s (10.7 to 12.3) |
+| tp-archiver, 4 split jobs | 11.5 s (11.5 to 11.5) | 12.5 s (12.1 to 12.9) |
+| **Archive, oldest 10%** | | |
+| pt-archiver, bulk delete, date index | 15.9 s (15.8 to 15.9) | 15.4 s (14.4 to 15.6) |
+| pt-archiver, bulk delete, date index, 4 processes | 9.2 s (9.2 to 9.8) | 8.6 s (6.9 to 9.7) |
+| tp-archiver, JSON lines, date index | 11.2 s (11.0 to 11.2) | 12.1 s (11.6 to 12.1) |
+| tp-archiver, JSON lines, date index, 4 workers | 6.6 s (6.6 to 6.7) | 6.2 s (6.0 to 7.0) |
+| tp-archiver, JSON lines, date index, 4 split jobs | 6.6 s (6.6 to 6.9) | 6.8 s (6.1 to 7.9) |
+| tp-archiver, JSON lines | 15.6 s (15.6 to 15.6) | 17.4 s (14.7 to 23.3) |
+| tp-archiver, JSON lines, 4 workers | 12.4 s (12.4 to 12.6) | 11.8 s (11.0 to 11.8) |
+| tp-archiver, JSON lines, 4 split jobs | 12.8 s (12.6 to 12.9) | 12.6 s (12.3 to 14.1) |
+
+All 192 runs finished, and none lost, duplicated or wrongly deleted a row.
+
+- **On the date index, the single reader is very likely the reason.** On spread-out rows, four
+  workers with one reader were hardly faster than one worker, apart from the noisy 2 GB archive.
+  Four jobs with a reader each were 2.3 to 3.8 times as fast as four workers, comparing
+  medians, and every split run beat every run with four workers. Both read the same rows
+  and about the same amount from disk.
+- **That closes the gap.** With 1 GB, every split run beat every run of four pt-archiver
+  processes, by about 0.4 s comparing medians. With 2 GB the medians were lower too, but the
+  ranges overlap, so that run only shows that tp-archiver is no slower.
+- **On the default key walk, splitting by date did not help.** Every job then walks the
+  whole table and skips the rows of the others: InnoDB read about 29 million rows instead
+  of 9 million. This does not show whether readers on separate key ranges would help. The
+  key walk also reads about 1,350 MB from disk, against 720 MB for the date index, which
+  may be why it stays behind.
+- **For old rows stored together, the reader matters little.** With the date index, four
+  workers were already 1.6 to 2 times as fast as one, and split jobs were about level with
+  them.
+- **What this does not separate:** split jobs also have their own processes and connections.
+  Time spent reading was not measured on its own.
+- **The 2 GB machine was much noisier.** The same setup took 4.2 s in one run and 10.5 s in
+  another. Differences between the two columns say nothing about memory.
+
 ## Why the date index was slower for spread-out rows
 
 A second experiment repeated the 1% purge through the date index, changing one thing at a
@@ -274,12 +347,16 @@ shuffled order.
 
 ## Limits
 
-- One table shape and one run of the benchmark for each memory size, each on its own
-  machine, on an idle server.
+- One table shape and an idle server. Each memory size had one run of the benchmark, on its
+  own machine, and 1 and 2 GB had a second one for the split jobs.
 - The server was on the same machine. With a slower network, every statement costs more,
   which should hurt setups that send one per row.
 - For spread-out rows, four pt-archiver processes were tried only on the date index, not on
   separate key ranges, which may be faster. Those rows do not compare the best of each.
+  The same goes for splitting tp-archiver's key walk.
+- In the [split-job runs](#splitting-tp-archiver-by-date-range), the setups ran in the same
+  order in all three repetitions, because the benchmark rotates its full list and only then
+  leaves out what was not selected. An effect of that order would not average out.
 - Only one chunk size was tried. Larger chunks may favour either tool.
 - Crashes, replication lag, uploads to S3 and archiving into another table were not tested.
 - This project is ours, not Percona's. To repeat the measurements, start the **Benchmark

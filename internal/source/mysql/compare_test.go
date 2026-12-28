@@ -27,6 +27,7 @@ import (
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 
+	"github.com/tupora/tp-archiver/internal/config"
 	"github.com/tupora/tp-archiver/internal/core"
 	"github.com/tupora/tp-archiver/internal/format"
 )
@@ -43,6 +44,9 @@ type compareStrategy struct {
 	// for it this is a number of processes, each with its own date range.
 	Workers int
 	Readers int // tp-archiver only; zero leaves the setting out
+	// Jobs splits tp-archiver's work like pt-archiver's: that many commands run
+	// at once, each with its own date range. Zero means one.
+	Jobs int
 }
 
 // The manual says that --bulk-delete implies --commit-each. Without the
@@ -69,6 +73,8 @@ var compareStrategies = map[string][]compareStrategy{
 		{Name: "tp-archiver, date index, 4 workers", ByDate: true, Workers: 4},
 		{Name: "tp-archiver, 4 workers, 4 readers", Workers: 4, Readers: 4},
 		{Name: "tp-archiver, date index, 4 workers, 4 readers", ByDate: true, Workers: 4, Readers: 4},
+		{Name: "tp-archiver, 4 split jobs", Workers: 1, Jobs: 4},
+		{Name: "tp-archiver, date index, 4 split jobs", ByDate: true, Workers: 1, Jobs: 4},
 	},
 	"archive": {
 		{Name: "pt-archiver, default options", PT: []string{}, Workers: 1},
@@ -83,6 +89,8 @@ var compareStrategies = map[string][]compareStrategy{
 		{Name: "tp-archiver, JSON lines, date index, 4 workers", Format: "jsonl", ByDate: true, Workers: 4},
 		{Name: "tp-archiver, JSON lines, 4 workers, 4 readers", Format: "jsonl", Workers: 4, Readers: 4},
 		{Name: "tp-archiver, JSON lines, date index, 4 workers, 4 readers", Format: "jsonl", ByDate: true, Workers: 4, Readers: 4},
+		{Name: "tp-archiver, JSON lines, 4 split jobs", Format: "jsonl", Workers: 1, Jobs: 4},
+		{Name: "tp-archiver, JSON lines, date index, 4 split jobs", Format: "jsonl", ByDate: true, Workers: 1, Jobs: 4},
 	},
 }
 
@@ -186,20 +194,18 @@ func (c *comparison) describe() {
 
 // commands returns the command lines for a strategy, to be run at once.
 func (c *comparison) commands(kind string, sc benchScenario, st compareStrategy, dir string) [][]string {
+	var all [][]string
 	if st.PT == nil {
-		return [][]string{{"tp-archiver", "run", "-config", filepath.Join(dir, "config.yaml")}}
+		for i := range max(1, st.Jobs) {
+			all = append(all, []string{"tp-archiver", "run", "-config", configPath(dir, i)})
+		}
+		return all
 	}
 	dsn := "h=127.0.0.1,P=3306,u=root,D=test,t=" + benchTable
 	if st.ByDate {
 		dsn += ",i=" + sc.Column
 	}
-	var all [][]string
-	total := c.rows / 1000 * sc.PerMille
-	for i := range st.Workers {
-		where := dateBefore(sc.Column, total*(i+1)/st.Workers)
-		if i > 0 {
-			where = fmt.Sprintf("%s >= '2020-01-01' + INTERVAL %d SECOND AND %s", sc.Column, total*i/st.Workers, where)
-		}
+	for i, where := range dateRanges(sc.Column, c.rows/1000*sc.PerMille, st.Workers) {
 		args := []string{"pt-archiver", "--source", dsn, "--where", where,
 			// MySQL 8 remembers the auto-increment counter, so the row with the
 			// highest key needs no protection. tp-archiver does the same.
@@ -211,6 +217,23 @@ func (c *comparison) commands(kind string, sc benchScenario, st compareStrategy,
 			args = append(args, "--file", filepath.Join(dir, fmt.Sprintf("rows-%d.tsv", i)))
 		}
 		all = append(all, append(args, st.PT...))
+	}
+	return all
+}
+
+func configPath(dir string, i int) string {
+	return filepath.Join(dir, fmt.Sprintf("config-%d.yaml", i))
+}
+
+// dateRanges splits the first seconds of the test dates into n conditions that
+// do not overlap.
+func dateRanges(column string, seconds, n int) []string {
+	all := make([]string, n)
+	for i := range all {
+		all[i] = dateBefore(column, seconds*(i+1)/n)
+		if i > 0 {
+			all[i] = fmt.Sprintf("%s >= '2020-01-01' + INTERVAL %d SECOND AND %s", column, seconds*i/n, all[i])
+		}
 	}
 	return all
 }
@@ -251,11 +274,12 @@ func (c *comparison) topStatements() string {
 	return out.String()
 }
 
-// config is tp-archiver's job file. Settings that are left out have their
-// default value, including chunk_size, which is benchChunk.
-func (c *comparison) config(kind string, sc benchScenario, st compareStrategy, where, dir string) string {
+// config is the job file of tp-archiver's command i. Settings that are left out
+// have their default value, including chunk_size, which is benchChunk. The
+// checkpoint and the archive are stored under the job's name.
+func (c *comparison) config(kind string, sc benchScenario, st compareStrategy, i int, where, dir string) string {
 	s := fmt.Sprintf(`jobs:
-  - name: bench
+  - name: bench-%d
     mode: %s
     workers: %d
     source:
@@ -264,7 +288,7 @@ func (c *comparison) config(kind string, sc benchScenario, st compareStrategy, w
       table: %s
       key: id
       where: %q
-`, kind, st.Workers, benchTable, where)
+`, i, kind, st.Workers, benchTable, where)
 	if st.ByDate {
 		s += "      order_by: " + sc.Column + "\n"
 	}
@@ -303,8 +327,10 @@ func (c *comparison) run(kind string, sc benchScenario, st compareStrategy, rep 
 	all := c.commands(kind, sc, st, dir)
 	_, described := c.queries[label]
 	if st.PT == nil {
-		if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(c.config(kind, sc, st, where, dir)), 0o644); err != nil {
-			c.Fatal(err)
+		for i, where := range dateRanges(sc.Column, c.rows/1000*sc.PerMille, len(all)) {
+			if err := os.WriteFile(configPath(dir, i), []byte(c.config(kind, sc, st, i, where, dir)), 0o644); err != nil {
+				c.Fatal(err)
+			}
 		}
 	} else if !described {
 		out, err := c.tool(append(slices.Clone(all[len(all)-1]), "--dry-run")...)
@@ -532,7 +558,7 @@ func (c *comparison) report() {
 	}
 	var md, queries strings.Builder
 	fmt.Fprintf(&md, "%s\n\nTotals are medians of whole commands, with the fastest and slowest run in brackets. The other columns are from the median run (the slower one of two), except the last three, which are the worst of all runs. Every run starts with a cold buffer pool and is stopped after %.0f s.\n\n"+
-		"With one worker, tp-archiver still reads the next chunk while it processes the current one. When archiving, it syncs every chunk to disk and reads it back before deleting. pt-archiver documents only that it flushes its file.\n",
+		"With one worker, tp-archiver still reads the next chunk while it processes the current one, and so does each of the split jobs, which are separate commands with one worker and one date range each. When archiving, it syncs every chunk to disk and reads it back before deleting. pt-archiver documents only that it flushes its file.\n",
 		c.info, benchLimit.Seconds())
 	for _, kind := range []string{"purge", "archive"} {
 		for _, sc := range benchScenarios {
@@ -595,6 +621,38 @@ func summarizeComparison(runs []compareResult) string {
 	}
 	return fmt.Sprintf("%s | %d | %.0f | %d | %d | %.0f MB | %s | %d | %s", total, len(runs),
 		float64(mid.Rows)/mid.Seconds, mid.Statements, mid.RowsRead, mid.MBRead, size, left, archive)
+}
+
+// TestSplitJobs checks that split jobs select what the pt-archiver processes
+// do, and that they cannot overwrite each other's files.
+func TestSplitJobs(t *testing.T) {
+	c := &comparison{bench: &bench{rows: 5000000}}
+	sc, dir := benchScenarios[2], t.TempDir()
+	pt := c.commands("archive", sc, compareStrategy{PT: ptBulkFile, ByDate: true, Workers: 4}, dir)
+	st := compareStrategy{Format: "jsonl", ByDate: true, Workers: 1, Jobs: 4}
+	tp := c.commands("archive", sc, st, dir)
+	ranges := dateRanges(sc.Column, 50000, 4)
+	if len(pt) != 4 || len(tp) != 4 || len(ranges) != 4 {
+		t.Fatalf("got %d, %d and %d parts, want 4", len(pt), len(tp), len(ranges))
+	}
+	names, files := map[string]bool{}, map[string]bool{}
+	for i, where := range ranges {
+		if !slices.Contains(pt[i], where) {
+			t.Errorf("pt-archiver process %d does not select %q", i, where)
+		}
+		cfg, err := config.Parse([]byte(c.config("archive", sc, st, i, where, dir)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := cfg.Jobs[0].Source.Where; got != where {
+			t.Errorf("job %d selects %q, want %q", i, got, where)
+		}
+		names[cfg.Jobs[0].Name] = true
+		files[tp[i][len(tp[i])-1]] = true
+	}
+	if len(names) != 4 || len(files) != 4 {
+		t.Errorf("jobs share a name or a config file: %v, %v", names, files)
+	}
 }
 
 func TestReadArchive(t *testing.T) {
