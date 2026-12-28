@@ -1,0 +1,77 @@
+name: Benchmark against pt-archiver
+
+# pt-archiver is run as a separate program from Percona's own image. No part of
+# it is copied into this repository or into anything we ship.
+on:
+  workflow_dispatch:
+    inputs:
+      rows:
+        description: Rows in the test table
+        default: "5000000"
+      repetitions:
+        description: Runs of each strategy
+        default: "3"
+  push:
+    branches: [bench/scan-strategies]
+    paths:
+      - internal/source/mysql/compare_test.go
+      - .github/workflows/benchmark-pt-archiver.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmark-pt-archiver-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      TP_BENCH_DATA: ${{ github.workspace }}/bench-data
+      TP_BENCH_OUT: ${{ github.workspace }}/bench-out
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      # As in benchmark.yml, plus: TLS is off and root has no password, so that
+      # both tools connect in the same way.
+      - name: Start MySQL
+        run: >-
+          docker run -d --name mysql --restart always -p 127.0.0.1:3306:3306
+          -e MYSQL_ALLOW_EMPTY_PASSWORD=yes -e MYSQL_DATABASE=test mysql:8.4
+          --innodb-buffer-pool-size=128M
+          --innodb-buffer-pool-dump-at-shutdown=OFF
+          --innodb-buffer-pool-load-at-startup=OFF
+          --innodb-fast-shutdown=0
+          --innodb-redo-log-capacity=1G
+          --skip-log-bin
+          --tls-version=
+      # Both tools run in this container.
+      - name: Start the tools container
+        run: |
+          mkdir -p "$TP_BENCH_DATA" "$TP_BENCH_OUT" bin
+          CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o bin/tp-archiver ./cmd/tp-archiver
+          docker run -d --name tools --init --network host --user "$(id -u):$(id -g)" \
+            -v "$TP_BENCH_DATA:$TP_BENCH_DATA" -v "$PWD/bin/tp-archiver:/usr/local/bin/tp-archiver:ro" \
+            --entrypoint sleep percona/percona-toolkit:3.7.2 infinity
+          docker exec tools sh -c 'command -v pt-archiver tp-archiver timeout'
+      - name: Run benchmark
+        run: go test ./internal/source/mysql -run TestComparePtArchiver -v -timeout 170m
+        env:
+          TP_BENCH_CONTAINER: tools
+          TP_BENCH_ROWS: ${{ inputs.rows || '200000' }}
+          TP_BENCH_REPS: ${{ inputs.repetitions || '1' }}
+      - name: Show results
+        if: always()
+        run: cat bench-out/report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Server log
+        if: failure()
+        run: docker logs --tail 50 mysql
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmark-pt-archiver
+          path: bench-out

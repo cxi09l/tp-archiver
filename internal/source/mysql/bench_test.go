@@ -70,7 +70,7 @@ type benchResult struct {
 	Strategy string  `json:"strategy"`
 	Rep      int     `json:"rep"`
 	Seconds  float64 `json:"seconds"`
-	Slowest  float64 `json:"slowest_read_seconds"` // measured for kind read only
+	Slowest  float64 `json:"slowest_read_seconds,omitempty"` // measured for kind read only
 	Rows     int64   `json:"rows"`
 	Expected int64   `json:"expected_rows"`
 	RowsRead int64   `json:"innodb_rows_read"`
@@ -440,25 +440,29 @@ func (b *bench) report() {
 // summarize formats the runs of one strategy as table cells.
 func summarize(runs []benchResult) string {
 	slices.SortFunc(runs, func(x, y benchResult) int { return cmp.Compare(x.Seconds, y.Seconds) })
-	first, mid, last := runs[0], runs[len(runs)/2], runs[len(runs)-1]
-
-	total := fmt.Sprintf("stopped at %.0f s with %.0f%% done", mid.Seconds, 100*float64(mid.Rows)/float64(mid.Expected))
-	if !mid.TimedOut {
-		median, over := mid.Seconds, ""
-		if len(runs) == 2 {
-			median = (first.Seconds + last.Seconds) / 2
-		}
-		if last.TimedOut {
-			over = "over "
-		}
-		total = fmt.Sprintf("%.1f s (%.1f to %s%.1f)", median, first.Seconds, over, last.Seconds)
-	}
+	mid := runs[len(runs)/2]
 	slowest := "not measured"
 	if mid.Kind == "read" {
 		longest := slices.MaxFunc(runs, func(x, y benchResult) int { return cmp.Compare(x.Slowest, y.Slowest) })
 		slowest = fmt.Sprintf("%.2f s", longest.Slowest)
 	}
-	return fmt.Sprintf("%s | %d | %s | %d | %.0f MB | %d", total, len(runs), slowest, mid.RowsRead, mid.MBRead, mid.Sorted)
+	return fmt.Sprintf("%s | %d | %s | %d | %.0f MB | %d", totalCell(runs), len(runs), slowest, mid.RowsRead, mid.MBRead, mid.Sorted)
+}
+
+// totalCell formats the total times of runs, which must be sorted by time.
+func totalCell(runs []benchResult) string {
+	first, mid, last := runs[0], runs[len(runs)/2], runs[len(runs)-1]
+	if mid.TimedOut {
+		return fmt.Sprintf("stopped at %.0f s with %.0f%% done", mid.Seconds, 100*float64(mid.Rows)/float64(mid.Expected))
+	}
+	median, over := mid.Seconds, ""
+	if len(runs) == 2 {
+		median = (first.Seconds + last.Seconds) / 2
+	}
+	if last.TimedOut {
+		over = "over "
+	}
+	return fmt.Sprintf("%.1f s (%.1f to %s%.1f)", median, first.Seconds, over, last.Seconds)
 }
 
 func TestSummarize(t *testing.T) {
