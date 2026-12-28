@@ -195,7 +195,7 @@ func watchMemory() func() float64 {
 				// A process may end at any time, so errors are not a problem.
 				if status, err := os.ReadFile(filepath.Join(dir, "status")); err == nil {
 					if name, mb := peakMemory(string(status)); name == "tp-archiver" || name == "pt-archiver" {
-						peaks[dir] = mb
+						peaks[dir] = max(peaks[dir], mb) // one that is exiting reports none
 					}
 				}
 			}
