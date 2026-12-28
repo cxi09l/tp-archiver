@@ -1,0 +1,64 @@
+name: Benchmark
+
+# Takes up to two hours of runner time, so it runs only by hand or when the
+# benchmark itself changes.
+on:
+  workflow_dispatch:
+    inputs:
+      rows:
+        description: Rows in the test table
+        default: "5000000"
+  push:
+    branches: [bench/scan-strategies]
+    paths:
+      - internal/source/mysql/bench_test.go
+      - .github/workflows/benchmark.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmark-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scans:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      # The benchmark empties the buffer pool by shutting the server down, so
+      # Docker has to start it again. A 128 MB pool keeps the table larger than
+      # memory, and fast-shutdown=0 finishes purging before the next run.
+      - name: Start MySQL
+        run: >-
+          docker run -d --name mysql --restart always -p 3306:3306
+          -e MYSQL_ROOT_PASSWORD=test -e MYSQL_DATABASE=test mysql:8.4
+          --innodb-buffer-pool-size=128M
+          --innodb-buffer-pool-dump-at-shutdown=OFF
+          --innodb-buffer-pool-load-at-startup=OFF
+          --innodb-fast-shutdown=0
+          --innodb-redo-log-capacity=1G
+          --skip-log-bin
+      - name: Run benchmark
+        run: |
+          mkdir -p "$TP_BENCH_OUT"
+          go test ./internal/source/mysql -run TestBenchmarkScans -v -timeout 145m
+        env:
+          TP_BENCH_MYSQL_DSN: root:test@tcp(127.0.0.1:3306)/test
+          TP_BENCH_ROWS: ${{ inputs.rows || '5000000' }}
+          TP_BENCH_OUT: ${{ github.workspace }}/bench-out
+      - name: Show results
+        if: always()
+        run: cat bench-out/report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Server log
+        if: failure()
+        run: docker logs --tail 50 mysql
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmark
+          path: bench-out
