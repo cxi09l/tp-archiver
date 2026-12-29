@@ -116,11 +116,15 @@ func remembersAutoIncrement(version string) bool {
 }
 
 func connect(ctx context.Context, dsn string) (*sql.DB, error) {
-	db, err := sql.Open("mysql", dsn)
+	db, err := open(dsn)
 	if err != nil {
 		return nil, err
 	}
 	if err := db.PingContext(ctx); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := checkSession(ctx, db); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -396,7 +400,7 @@ func convert(v any, kind core.Kind) (any, error) {
 		return []byte(text), nil
 	}
 	if !utf8.ValidString(text) {
-		return nil, errors.New("text is not valid UTF-8; set charset=utf8mb4 in the DSN")
+		return nil, errors.New("the stored text is not valid UTF-8, so it cannot be archived unchanged")
 	}
 	return text, nil
 }
