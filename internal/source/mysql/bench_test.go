@@ -107,7 +107,7 @@ func TestBenchmarkScans(t *testing.T) {
 					return
 				}
 				// Start each repetition with a different strategy, so that
-				// drift on the machine does not favour one of them.
+				// drift on the machine favours none of them every time.
 				b.run("read", sc, benchStrategies[(i+rep-1)%len(benchStrategies)], rep)
 			}
 		}
@@ -117,6 +117,9 @@ func TestBenchmarkScans(t *testing.T) {
 	scenarios := slices.DeleteFunc(slices.Clone(benchScenarios), func(sc benchScenario) bool { return !sc.Purge })
 	for _, sc := range scenarios {
 		for rep := 1; rep <= benchWarmUps; rep++ {
+			if b.outOfTime() {
+				return
+			}
 			b.run("purge", sc, benchStrategy{Name: benchWarmUp, OrderBy: true, Index: true}, rep)
 		}
 	}
@@ -580,6 +583,10 @@ func TestSummarize(t *testing.T) {
 
 	compared := []compareResult{{benchResult: run(4, false)}, {benchResult: run(1, false)}}
 	if got, want := summarizeComparison(compared), "2.5 s (1.0 to 4.0) | 2 | 20 | 0 | 0 | 250 MB |"; !strings.HasPrefix(got, want) {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+	compared[0].Error = "failed"
+	if got, want := summarizeComparison(compared), "1 of 2 runs failed | 2 | - | 0 | 0 | 250 MB |"; !strings.HasPrefix(got, want) {
 		t.Errorf("got  %s\nwant %s", got, want)
 	}
 }

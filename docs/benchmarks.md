@@ -11,9 +11,10 @@ walking an index on the date column with `order_by`?
   (0.8 s against 3.8 s) and lost at 1% (7.3 s against 3.8 s) and 10% (71.9 s against
   3.8 s). The break-even point on this machine is between 0.1% and 1%.
 - **`scan_window` keeps queries short.** The slowest read was 0.12 s with it and 3.59 s
-  without it. It added no measurable read time, with one exception: at 0.1% with the date
-  index present it took 3.8 s against 0.8 s. MySQL used the date index by itself there,
-  but finding the windows still walks every key.
+  without it. It added no measurable read time here, with one exception: at 0.1% with the
+  date index present it took 3.8 s against 0.8 s. MySQL used the date index by itself there,
+  but finding the windows still walks every key. In [a later benchmark](#limits) it added 13 to
+  31% for spread-out rows.
 
 The default key walk (with `scan_window`) reads the whole table whatever matches, so its
 time grows with the table. `order_by` reads only the matching range, but when those rows
@@ -118,9 +119,11 @@ These purges read whole rows. Since then, purges with `order_by` read only the k
 - Purges were measured for two of the four cases.
 - In the purges above, `order_by` always had the faster of
   [two table layouts](pt-archiver-comparison.md#the-order-of-the-runs). A balanced repeat with
-  the current version, on a slower machine, led to the same conclusions. For old rows `order_by`
-  took 17.8 s, against 30.3 s for the default key walk. For 1% spread out it took 30.6 s, against
-  14.0 s.
+  the current version, on a slower machine, led to the same conclusions about `order_by`. For
+  old rows its purges took 17.8 s, against 30.3 s for the default key walk. For 1% spread out
+  they took 30.6 s, against 14.0 s.
+- In that repeat, `scan_window` did cost read time when the rows were spread out: 13 to 31%,
+  apart from the exception above. Why it cost nothing in the first benchmark was not examined.
 - No other traffic, replicas or uploads were involved.
 
 ## Running it again

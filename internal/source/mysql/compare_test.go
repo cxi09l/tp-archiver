@@ -154,6 +154,9 @@ func TestComparePtArchiver(t *testing.T) {
 	scenarios := slices.DeleteFunc(slices.Clone(benchScenarios), func(sc benchScenario) bool { return !sc.Purge })
 	for _, sc := range scenarios {
 		for rep := 1; rep <= benchWarmUps; rep++ {
+			if c.outOfTime() {
+				return
+			}
 			c.run("purge", sc, compareStrategy{Name: benchWarmUp, ByDate: true, Workers: 1}, rep)
 		}
 	}
@@ -672,14 +675,15 @@ func summarizeComparison(runs []compareResult) string {
 	}
 	mid := runs[len(runs)/2]
 	total, size, archive := totalCell(plain), "-", "- | -"
+	speed := fmt.Sprintf("%.0f", float64(mid.Rows)/medianSeconds(plain))
 	if failed > 0 {
-		total = fmt.Sprintf("%d of %d runs failed", failed, len(runs))
+		total, speed = fmt.Sprintf("%d of %d runs failed", failed, len(runs)), "-"
 	}
 	if mid.Kind == "archive" {
 		size, archive = fmt.Sprintf("%.0f MB", float64(mid.Bytes)/(1<<20)), fmt.Sprintf("%d | %d", twice, lost)
 	}
-	return fmt.Sprintf("%s | %d | %.0f | %d | %d | %.0f MB | %.0f MB | %s | %d | %s", total, len(runs),
-		float64(mid.Rows)/medianSeconds(plain), mid.Statements, mid.RowsRead, meanMBRead(plain), mid.MemoryMB, size, left, archive)
+	return fmt.Sprintf("%s | %d | %s | %d | %d | %.0f MB | %.0f MB | %s | %d | %s", total, len(runs),
+		speed, mid.Statements, mid.RowsRead, meanMBRead(plain), mid.MemoryMB, size, left, archive)
 }
 
 // TestSplitJobs checks that split jobs select what the pt-archiver processes

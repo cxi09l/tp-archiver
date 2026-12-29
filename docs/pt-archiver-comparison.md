@@ -15,7 +15,7 @@ memory. With 1 GB of memory for MySQL and four at once
   where tp-archiver was half as fast before. In the most reliable benchmark, the third, the lead
   was 30% for old rows and 7% for spread-out rows, where the ranges of the runs overlap.
 - **Archives of old rows were faster too,** by 16 to 23%. Archives of spread-out rows were 20 to
-  22% slower in two of the benchmarks and 7% faster in the other.
+  22% slower in two of the benchmarks and 6% faster in the other.
 - **tp-archiver used 30 to 70 MB,** and the four pt-archiver processes 131 MB together.
 
 The rest of this section is about the earlier version.
@@ -336,8 +336,8 @@ versions ran on the same machine in the same benchmark:
 Medians of eight runs, going through the setups in both directions. All setups have one
 reader. Compare only within a column pair, because each memory size had its own machine. This
 benchmark was not balanced: "after" always had the faster [table layout](#the-order-of-the-runs).
-Gains of less than 10% may come from that. For old rows with one worker and 1 GB, a balanced
-benchmark showed 2% instead of 8%.
+Gains of less than 10% with 1 GB, and of up to about 20% with 128 MB, may come from that. For
+old rows with one worker and 1 GB, a balanced benchmark showed 2% instead of 8%.
 
 | Job and setup | 1 GB, before | 1 GB, after | 128 MB, before | 128 MB, after |
 |---|---|---|---|---|
@@ -455,14 +455,16 @@ table alternate between two layouts. With 1 GB, purges of the oldest 10% through
 read about 250 MB on one of them and 290 MB on the other.
 
 - **One layout is slower.** With 256 MB or more, purges of the oldest 10% took 3 to 5% longer on
-  it on average, and those of spread-out rows 1 to 2%. With 128 MB the difference went from
-  nothing up to 22%.
+  it on average, and those of spread-out rows 2 to 4%. With 128 MB it was up to 22% for old rows,
+  and the times of spread-out rows varied too much to tell.
 - **Most benchmarks here did not account for it.** Three runs cannot be split evenly between two
   layouts. With an even number of setups, each one even got the same layout every time. That was
-  the case for the split jobs and the [purge times](#purge-times) above.
+  the case for the split jobs, [several readers](#several-readers) and the
+  [purge times](#purge-times) above.
 - **The workflow now does.** Every setup runs twice in a row, which gives it both layouts, and
-  every second pair runs in the opposite order. The first four purges of a new table do not count,
-  because they differ from later ones.
+  every second pair runs in the opposite order. For old and for spread-out rows, the first four
+  purges do not count, because they differ from later ones. The third benchmark above left out
+  only the first.
 
 ## Why the date index was slower for spread-out rows
 
@@ -536,6 +538,7 @@ shuffled order.
 - Crashes, replication lag, uploads to S3 and archiving into another table were not tested.
 - This project is ours, not Percona's. To repeat the measurements, start the **Benchmark
   against pt-archiver** workflow by hand and choose the `memory` size. It makes four runs of
-  each setup, and `repetitions` has to be a multiple of 4. With every setup, expect up to 2 hours
-  with 1 GB and about 4 and a half hours with 128 MB; `strategies` limits it to some of them. It
-  leaves the raw results and pt-archiver's exact commands as an artifact.
+  each setup, and `repetitions` has to be a multiple of 4. With every setup, it should take 2 to
+  2 and a half hours with 1 GB and about 4 and a half hours with 128 MB. These are estimates;
+  `strategies` limits it to some of the setups. It leaves the raw results and pt-archiver's exact
+  commands as an artifact.
