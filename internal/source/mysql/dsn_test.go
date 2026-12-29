@@ -14,6 +14,7 @@ func withOptions(dsn, options string) string {
 	}
 	return dsn + "?" + options
 }
+
 // TestDSNOptions checks on MySQL that no option in the DSN changes the values
 // that are read: a job either gets the stored values or does not start. See
 // TestArchiveIntegration.
