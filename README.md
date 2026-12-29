@@ -54,6 +54,28 @@ holds the version that was read. Choose a `where` that selects rows nobody edits
 
 Do not run the same job twice at the same time. The Helm chart prevents this.
 
+### Options in the MySQL DSN
+
+The DSN needs no options. Some would change values as they are read, so that the archive
+differs from the deleted row. This applies to the replica's DSN too:
+
+| Option | What happens |
+|---|---|
+| `parseTime`, `interpolateParams`, `tinyInt1IsBool`, `columnsWithAlias` | Overridden: always off. `loc` and `timeTruncate` then have no effect. |
+| `charset`, `collation`, `character_set_client`, `character_set_connection`, `character_set_results` | The job stops with an error unless the connection uses `utf8mb4`. |
+| `sql_mode` with `PAD_CHAR_TO_FULL_LENGTH` | The job stops with an error. |
+| `transaction_isolation` (or `tx_isolation`) set to `READ-UNCOMMITTED`, or written with `@@` and no scope | The job stops with an error. |
+| `autocommit=0` | The job stops with an error. |
+| `system_versioning_asof` (MariaDB) | The job stops with an error unless it is `DEFAULT`. |
+
+The refused settings are checked on the server for every connection, so its own
+configuration can cause these errors as well.
+
+Other options are passed on, including `time_zone`. TIMESTAMP values are archived as local
+time in the session's time zone, and the archive does not record which one that was. Add
+`time_zone=%27%2B00:00%27` to the DSN to archive them in UTC. That also changes how dates
+in `where` are compared with them.
+
 ## Avoiding slow primary-key scans
 
 Walking a table by its auto-increment key is slow when the filter is on another column:

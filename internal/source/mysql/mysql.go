@@ -126,15 +126,10 @@ func remembersAutoIncrement(version string) bool {
 }
 
 func connect(ctx context.Context, dsn string) (*sql.DB, error) {
-	cfg, err := parseDSN(dsn)
+	db, err := open(dsn)
 	if err != nil {
 		return nil, err
 	}
-	conn, err := mysql.NewConnector(cfg)
-	if err != nil {
-		return nil, errDSN // err can repeat parts of the DSN
-	}
-	db := sql.OpenDB(conn)
 	// Every reader and worker should keep its connection between queries. The
 	// default is to keep two.
 	db.SetMaxIdleConns(64)
@@ -479,7 +474,7 @@ func convert(v any, kind core.Kind) (any, error) {
 		return []byte(text), nil
 	}
 	if !utf8.ValidString(text) {
-		return nil, errors.New("text is not valid UTF-8; set charset=utf8mb4 in the DSN")
+		return nil, errors.New("the stored text is not valid UTF-8, so it cannot be archived unchanged")
 	}
 	return text, nil
 }
