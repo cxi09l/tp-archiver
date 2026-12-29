@@ -4,6 +4,8 @@ import (
 	"context"
 	"testing"
 
+	"github.com/go-sql-driver/mysql"
+
 	"github.com/tupora/tp-archiver/internal/core"
 	"github.com/tupora/tp-archiver/internal/format"
 	"github.com/tupora/tp-archiver/internal/sink/local"
@@ -74,6 +76,26 @@ func TestExactPurgeAmbiguousKeys(t *testing.T) {
 	s := openExact(t, Config{DSN: dsn, Key: "k", OrderBy: "n", KeysOnly: true})
 	if c, err := s.ReadChunk(context.Background(), nil, 1); err == nil {
 		t.Fatalf("read %v, want an error", c.Rows)
+	}
+}
+
+// TestExactEmptyStringIsNull checks that the text check does not depend on an
+// SQL mode of MariaDB in which '' means NULL.
+func TestExactEmptyStringIsNull(t *testing.T) {
+	db, dsn, exec := exactTable(t, "id INT PRIMARY KEY, note TEXT CHARACTER SET gbk")
+	exec("INSERT INTO tp_test_exact VALUES (1, '订单'), (2, '订单?')")
+	cfg, err := mysql.ParseDSN(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Params = map[string]string{"sql_mode": "'EMPTY_STRING_IS_NULL'"}
+	if other, err := connect(context.Background(), cfg.FormatDSN()); err != nil {
+		t.Skipf("the server does not have the mode: %v", err)
+	} else {
+		other.Close()
+	}
+	if rows := archiveAll(t, db, openExact(t, Config{DSN: cfg.FormatDSN(), Key: "id"}), 1); len(rows) != 2 {
+		t.Fatalf("got %q", rows)
 	}
 }
 

@@ -265,7 +265,7 @@ func TestExactAmbiguousKeys(t *testing.T) {
 }
 
 // TestExactUnmappedText has text that the server cannot express in Unicode. It
-// must not be archived as question marks.
+// must not be archived as question marks or replacement characters.
 func TestExactUnmappedText(t *testing.T) {
 	for _, tc := range []struct{ charset, code string }{
 		{"big5", "0xC840"},
@@ -273,6 +273,9 @@ func TestExactUnmappedText(t *testing.T) {
 		{"cp932", "0x8540"},
 		{"euckr", "0xA2E8"},
 		{"cp1251", "0x98"},
+		{"big5", "0xA240"},
+		{"tis620", "0xA0"},
+		{"tis620", "0xFF"},
 		{"greek", "0xFF"},
 		{"ascii", "0xE9"},
 		{"ucs2", "0xD800"},
@@ -280,7 +283,7 @@ func TestExactUnmappedText(t *testing.T) {
 		{"latin1", "0x81"},
 	} {
 		for _, col := range []string{"note", "k"} {
-			t.Run(tc.charset+" "+col, func(t *testing.T) {
+			t.Run(tc.charset+" "+tc.code+" "+col, func(t *testing.T) {
 				db, dsn, exec := exactTable(t, "id INT PRIMARY KEY, k VARCHAR(9) CHARACTER SET "+tc.charset+
 					" NOT NULL, note TEXT CHARACTER SET "+tc.charset+", UNIQUE KEY (k)")
 				exec("INSERT INTO tp_test_exact VALUES (1, 'a', 'a?'), (2, 'b', NULL)")
@@ -294,7 +297,7 @@ func TestExactUnmappedText(t *testing.T) {
 					return
 				}
 				for _, v := range c.Rows[1] {
-					if text, ok := v.(string); ok && strings.Contains(text, "?") {
+					if text, ok := v.(string); ok && strings.ContainsAny(text, "?\uFFFD") {
 						t.Fatalf("archived as %q", c.Rows[1])
 					}
 				}
