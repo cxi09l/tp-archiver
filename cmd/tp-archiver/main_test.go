@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -103,5 +104,46 @@ jobs:
 				}
 			}
 		})
+	}
+}
+
+// TestMalformedDSNIsNotRepeated checks that no part of a malformed DSN reaches
+// the log, the files next to the archive, or the status that the TUI also shows.
+func TestMalformedDSNIsNotRepeated(t *testing.T) {
+	t.Setenv("TP_TEST_BAD_DSN", "root:FAKE1/FAKE2@tcp(127.0.0.1:1)")
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	dir := t.TempDir()
+	cfg := `
+jobs:
+  - name: bad
+    source: {driver: mysql, dsn_env: TP_TEST_BAD_DSN, table: t, key: id}
+    sink: {driver: local, path: "` + filepath.ToSlash(dir) + `"}
+`
+	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if code := run(context.Background(), []string{"run", "-config", path}, &out, &out); code != 1 {
+		t.Errorf("run: exit code %d, want 1", code)
+	}
+	if !strings.Contains(out.String(), "job failed") {
+		t.Errorf("the failure is not logged:\n%s", out.String())
+	}
+	if code := run(context.Background(), []string{"status", "-config", path}, &out, &out); code != 0 {
+		t.Errorf("status: exit code %d, want 0", code)
+	}
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		data, err := os.ReadFile(p)
+		out.Write(data)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "FAKE") {
+		t.Errorf("part of the password is repeated:\n%s", out.String())
 	}
 }
