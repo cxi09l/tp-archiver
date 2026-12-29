@@ -9,7 +9,7 @@ on:
         description: Rows in the test table
         default: "5000000"
       repetitions:
-        description: Runs of each strategy, an even number
+        description: Runs of each strategy, a multiple of 4
         default: "4"
       strategies:
         description: Run only the strategies matching this regular expression

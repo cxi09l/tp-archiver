@@ -103,6 +103,9 @@ func TestBenchmarkScans(t *testing.T) {
 	for rep := 1; rep <= benchReps; rep++ {
 		for _, sc := range benchScenarios {
 			for i := range benchStrategies {
+				if b.outOfTime() {
+					return
+				}
 				// Start each repetition with a different strategy, so that
 				// drift on the machine does not favour one of them.
 				b.run("read", sc, benchStrategies[(i+rep-1)%len(benchStrategies)], rep)
@@ -113,27 +116,36 @@ func TestBenchmarkScans(t *testing.T) {
 	purges := slices.DeleteFunc(slices.Clone(benchStrategies), func(st benchStrategy) bool { return !st.Purge })
 	scenarios := slices.DeleteFunc(slices.Clone(benchScenarios), func(sc benchScenario) bool { return !sc.Purge })
 	for _, sc := range scenarios {
-		b.run("purge", sc, benchStrategy{Name: benchFirstRun, OrderBy: true, Index: true}, 0)
+		for rep := 1; rep <= benchWarmUps; rep++ {
+			b.run("purge", sc, benchStrategy{Name: benchWarmUp, OrderBy: true, Index: true}, rep)
+		}
 	}
 	for pair := range benchPairs {
 		for _, sc := range scenarios {
 			for i, st := range runOrder(purges, pair) {
+				if i%2 == 0 && b.outOfTime() {
+					return
+				}
 				b.run("purge", sc, st, 2*pair+1+i%2)
 			}
 		}
 	}
 }
 
-// benchFirstRun names a purge that is left out of the reports. The first one
-// on a freshly loaded table reads less from disk than all later ones.
-const benchFirstRun = "first purge of the new table, not counted"
+// The first purges of a freshly loaded table read less or more from disk than
+// later ones. They have a name that no strategy has, so the reports leave them out.
+const (
+	benchWarmUp  = "warm-up, not counted"
+	benchWarmUps = 4 // for each scenario
+)
 
 // runOrder returns the order in which to run strategies that delete rows.
 //
 // Deleting rows and restoring them makes the table alternate between two
 // layouts, and a purge can take 5% longer on one of them. Two runs in a row get
-// one of each, whatever ran or was skipped before them. Every other time the
-// order is reversed, so that drift on the machine does not favour a strategy.
+// one of each, whatever ran or was skipped before them. Every second pair runs
+// in the opposite order. With an even number of pairs, steady drift on the
+// machine does not favour a strategy either.
 func runOrder[S any](strategies []S, pair int) []S {
 	var order []S
 	for _, st := range strategies {
@@ -277,16 +289,22 @@ func (b *bench) load() {
 	b.Logf("loaded in %s: %s", time.Since(start).Round(time.Second), b.info)
 }
 
+// outOfTime says when to stop, before go test ends the benchmark in the middle
+// of a run. There has to be room for two runs with their setup and restore.
+func (b *bench) outOfTime() bool {
+	end, ok := b.Deadline()
+	if !ok || time.Until(end) >= 15*time.Minute {
+		return false
+	}
+	b.Log("no time left for more runs")
+	return true
+}
+
 func (b *bench) run(kind string, sc benchScenario, st benchStrategy, rep int) {
 	for _, r := range b.results {
 		if r.Kind == kind && r.Scenario == sc.Name && r.Strategy == st.Name && r.TimedOut {
 			return // it would only time out again
 		}
-	}
-	// Leave room for one run with its setup and restore.
-	if end, ok := b.Deadline(); ok && time.Until(end) < 15*time.Minute {
-		b.Logf("no time left for %s: %s: %s, repetition %d", kind, sc.Name, st.Name, rep)
-		return
 	}
 
 	where := fmt.Sprintf("%s < '2020-01-01' + INTERVAL %d SECOND", sc.Column, b.rows/1000*sc.PerMille)
@@ -461,7 +479,7 @@ func (b *bench) report() {
 		return
 	}
 	var md strings.Builder
-	fmt.Fprintf(&md, "%s\n\nTotals are medians, with the fastest and slowest run in brackets. Slowest read covers all runs; the columns after it are from the median run (the slower one of the middle two). Every run starts with a cold buffer pool and is stopped after %.0f s.\n",
+	fmt.Fprintf(&md, "%s\n\nTotals are medians, with the fastest and slowest run in brackets. Slowest read covers all runs, and read from disk is their mean. The other columns are from the median run (the slower one of the middle two). Every run starts with a cold buffer pool and is stopped after %.0f s.\n",
 		b.info, benchLimit.Seconds())
 	for _, kind := range []string{"read", "purge"} {
 		if kind == "purge" {
@@ -506,7 +524,7 @@ func summarize(runs []benchResult) string {
 		longest := slices.MaxFunc(runs, func(x, y benchResult) int { return cmp.Compare(x.Slowest, y.Slowest) })
 		slowest = fmt.Sprintf("%.2f s", longest.Slowest)
 	}
-	return fmt.Sprintf("%s | %d | %s | %d | %.0f MB | %d", totalCell(runs), len(runs), slowest, mid.RowsRead, mid.MBRead, mid.Sorted)
+	return fmt.Sprintf("%s | %d | %s | %d | %.0f MB | %d", totalCell(runs), len(runs), slowest, mid.RowsRead, meanMBRead(runs), mid.Sorted)
 }
 
 // totalCell formats the total times of runs, which must be sorted by time.
@@ -515,32 +533,53 @@ func totalCell(runs []benchResult) string {
 	if mid.TimedOut {
 		return fmt.Sprintf("stopped at %.0f s with %.0f%% done", mid.Seconds, 100*float64(mid.Rows)/float64(mid.Expected))
 	}
-	median, over := mid.Seconds, ""
-	if len(runs)%2 == 0 {
-		median = (runs[len(runs)/2-1].Seconds + mid.Seconds) / 2
-	}
+	over := ""
 	if last.TimedOut {
 		over = "over "
 	}
-	return fmt.Sprintf("%.1f s (%.1f to %s%.1f)", median, first.Seconds, over, last.Seconds)
+	return fmt.Sprintf("%.1f s (%.1f to %s%.1f)", medianSeconds(runs), first.Seconds, over, last.Seconds)
+}
+
+// medianSeconds expects runs that are sorted by time.
+func medianSeconds(runs []benchResult) float64 {
+	mid := runs[len(runs)/2]
+	if len(runs)%2 == 0 && !mid.TimedOut {
+		return (runs[len(runs)/2-1].Seconds + mid.Seconds) / 2
+	}
+	return mid.Seconds
+}
+
+// meanMBRead covers all runs, because a single one shows only one of the two
+// layouts that runOrder describes.
+func meanMBRead(runs []benchResult) float64 {
+	sum := 0.0
+	for _, r := range runs {
+		sum += r.MBRead
+	}
+	return sum / float64(len(runs))
 }
 
 func TestSummarize(t *testing.T) {
 	run := func(secs float64, timedOut bool) benchResult {
-		return benchResult{Kind: "read", Seconds: secs, Rows: 50, Expected: 100, TimedOut: timedOut}
+		return benchResult{Kind: "read", Seconds: secs, Rows: 50, Expected: 100, MBRead: 100 * secs, TimedOut: timedOut}
 	}
 	for _, tc := range []struct {
 		runs []benchResult
 		want string
 	}{
 		{[]benchResult{run(3, false), run(1, false), run(2, false)}, "2.0 s (1.0 to 3.0) | 3 |"},
-		{[]benchResult{run(4, false), run(2, false)}, "3.0 s (2.0 to 4.0) | 2 |"},
-		{[]benchResult{run(9, false), run(2, false), run(1, false), run(4, false)}, "3.0 s (1.0 to 9.0) | 4 |"},
+		{[]benchResult{run(4, false), run(2, false)}, "3.0 s (2.0 to 4.0) | 2 | 0.00 s | 0 | 300 MB |"},
+		{[]benchResult{run(9, false), run(2, false), run(1, false), run(4, false)}, "3.0 s (1.0 to 9.0) | 4 | 0.00 s | 0 | 400 MB |"},
 		{[]benchResult{run(300, true), run(280, false), run(270, false)}, "280.0 s (270.0 to over 300.0) | 3 |"},
 		{[]benchResult{run(300, true), run(280, false)}, "stopped at 300 s with 50% done | 2 |"},
 	} {
 		if got := summarize(tc.runs); !strings.HasPrefix(got, tc.want) {
 			t.Errorf("got  %s\nwant %s", got, tc.want)
 		}
+	}
+
+	compared := []compareResult{{benchResult: run(4, false)}, {benchResult: run(1, false)}}
+	if got, want := summarizeComparison(compared), "2.5 s (1.0 to 4.0) | 2 | 20 | 0 | 0 | 250 MB |"; !strings.HasPrefix(got, want) {
+		t.Errorf("got  %s\nwant %s", got, want)
 	}
 }

@@ -131,12 +131,15 @@ func TestComparePtArchiver(t *testing.T) {
 		t.Fatalf("TP_BENCH_ROWS: %v", err)
 	}
 	reps, err := strconv.Atoi(os.Getenv("TP_BENCH_REPS"))
-	if err != nil || reps < 2 || reps%2 != 0 {
-		t.Fatalf("TP_BENCH_REPS is %q, want an even number, because runs come in pairs", os.Getenv("TP_BENCH_REPS"))
+	if err != nil || reps < 4 || reps%4 != 0 {
+		t.Fatalf("TP_BENCH_REPS is %q, want a multiple of 4: two runs in a row, in both directions", os.Getenv("TP_BENCH_REPS"))
 	}
 	only, err := regexp.Compile(os.Getenv("TP_BENCH_STRATEGIES"))
 	if err != nil {
 		t.Fatalf("TP_BENCH_STRATEGIES: %v", err)
+	}
+	if len(selectStrategies("purge", only))+len(selectStrategies("archive", only)) == 0 {
+		t.Fatalf("TP_BENCH_STRATEGIES %q matches no strategy", only)
 	}
 	c := &comparison{
 		bench:     &bench{T: t, dsn: "root@tcp(127.0.0.1:3306)/test", rows: n, want: map[string]benchWant{}},
@@ -150,12 +153,17 @@ func TestComparePtArchiver(t *testing.T) {
 
 	scenarios := slices.DeleteFunc(slices.Clone(benchScenarios), func(sc benchScenario) bool { return !sc.Purge })
 	for _, sc := range scenarios {
-		c.run("purge", sc, compareStrategy{Name: benchFirstRun, ByDate: true, Workers: 1}, 0)
+		for rep := 1; rep <= benchWarmUps; rep++ {
+			c.run("purge", sc, compareStrategy{Name: benchWarmUp, ByDate: true, Workers: 1}, rep)
+		}
 	}
 	for pair := range reps / 2 {
 		for _, kind := range []string{"purge", "archive"} {
 			for _, sc := range scenarios {
 				for i, st := range runOrder(selectStrategies(kind, only), pair) {
+					if i%2 == 0 && c.outOfTime() {
+						return
+					}
 					c.run(kind, sc, st, 2*pair+1+i%2)
 				}
 			}
@@ -359,12 +367,6 @@ func (c *comparison) run(kind string, sc benchScenario, st compareStrategy, rep 
 		if r.Kind == kind && r.Scenario == sc.Name && r.Strategy == st.Name && r.TimedOut {
 			return // it would only time out again
 		}
-	}
-	// Leave room for two runs with their setup and restore, and never stop
-	// between the runs of a pair.
-	if end, ok := c.Deadline(); ok && rep%2 == 1 && time.Until(end) < 15*time.Minute {
-		c.Logf("no time left for %s: %s: %s, repetition %d", kind, sc.Name, st.Name, rep)
-		return
 	}
 	label := kind + ": " + sc.Name + ": " + st.Name
 
@@ -614,7 +616,7 @@ func (c *comparison) report() {
 		return
 	}
 	var md, queries strings.Builder
-	fmt.Fprintf(&md, "%s\n\nTotals are medians of whole commands, with the fastest and slowest run in brackets. The other columns are from the median run (the slower one of the middle two), except the last three, which are the worst of all runs. Every run starts with a cold buffer pool and is stopped after %.0f s.\n\n"+
+	fmt.Fprintf(&md, "%s\n\nTotals are medians of whole commands, with the fastest and slowest run in brackets. Rows per second belong to the median, and read from disk is the mean of all runs. The other columns are from the median run (the slower one of the middle two), except the last three, which are the worst of all runs. Every run starts with a cold buffer pool and is stopped after %.0f s.\n\n"+
 		"With one worker, tp-archiver still reads the next chunk while it processes the current one, and so does each of the split jobs, which are separate commands with one worker and one date range each. When archiving, it syncs every chunk to disk and reads it back before deleting. pt-archiver documents only that it flushes its file.\n",
 		c.info, benchLimit.Seconds())
 	for _, kind := range []string{"purge", "archive"} {
@@ -677,7 +679,7 @@ func summarizeComparison(runs []compareResult) string {
 		size, archive = fmt.Sprintf("%.0f MB", float64(mid.Bytes)/(1<<20)), fmt.Sprintf("%d | %d", twice, lost)
 	}
 	return fmt.Sprintf("%s | %d | %.0f | %d | %d | %.0f MB | %.0f MB | %s | %d | %s", total, len(runs),
-		float64(mid.Rows)/mid.Seconds, mid.Statements, mid.RowsRead, mid.MBRead, mid.MemoryMB, size, left, archive)
+		float64(mid.Rows)/medianSeconds(plain), mid.Statements, mid.RowsRead, meanMBRead(plain), mid.MemoryMB, size, left, archive)
 }
 
 // TestSplitJobs checks that split jobs select what the pt-archiver processes
