@@ -56,22 +56,25 @@ jobs:
 }
 
 // TestMySQLConfig checks that only a purge with order_by reads just the keys. An
-// archive that did so would store no other columns and then delete the rows.
+// archive that did so would store no other columns and then delete the rows. Only
+// with one worker does such a purge load rows ahead of the deletes.
 func TestMySQLConfig(t *testing.T) {
 	for _, tc := range []struct {
-		mode, orderBy string
-		keys, deletes bool
+		mode, orderBy       string
+		workers             int
+		keys, load, deletes bool
 	}{
-		{"purge", "at", true, true},
-		{"purge", "", false, true},
-		{"archive", "at", false, true},
-		{"archive", "", false, true},
-		{"copy", "at", false, false}, // the config refuses this one, too
-		{"copy", "", false, false},
+		{"purge", "at", 1, true, true, true},
+		{"purge", "at", 2, true, false, true},
+		{"purge", "", 1, false, false, true},
+		{"archive", "at", 1, false, false, true},
+		{"archive", "", 1, false, false, true},
+		{"copy", "at", 1, false, false, false}, // the config refuses this one, too
+		{"copy", "", 1, false, false, false},
 	} {
-		c := mysqlConfig(config.Job{Mode: tc.mode, MaxChunkMB: 16, Source: config.Source{OrderBy: tc.orderBy}}, "", "")
-		if c.KeysOnly != tc.keys || c.Deletes != tc.deletes || c.Purge != (tc.mode == "purge") || c.MaxChunkBytes != 16<<20 {
-			t.Errorf("%+v: got KeysOnly %v, Deletes %v, Purge %v, MaxChunkBytes %d", tc, c.KeysOnly, c.Deletes, c.Purge, c.MaxChunkBytes)
+		c := mysqlConfig(config.Job{Mode: tc.mode, Workers: tc.workers, MaxChunkMB: 16, Source: config.Source{OrderBy: tc.orderBy}}, "", "")
+		if c.KeysOnly != tc.keys || c.LoadRows != tc.load || c.Deletes != tc.deletes || c.Purge != (tc.mode == "purge") || c.MaxChunkBytes != 16<<20 {
+			t.Errorf("%+v: got KeysOnly %v, LoadRows %v, Deletes %v, Purge %v, MaxChunkBytes %d", tc, c.KeysOnly, c.LoadRows, c.Deletes, c.Purge, c.MaxChunkBytes)
 		}
 	}
 }

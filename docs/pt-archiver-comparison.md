@@ -350,12 +350,62 @@ reader. Compare only within a column pair, because each memory size had its own 
   they run in parallel. Before, the reader loaded them one after the other. With 128 MB, four
   workers were no faster than one there.
 - **One setup got slower.** With 1 GB, one worker on the date index took 13% longer for
-  spread-out rows. The reader used to load the rows ahead of the delete, and no longer does.
-  Use several workers there, or leave `order_by` out.
+  spread-out rows. The reader used to load the rows ahead of the delete, and no longer did.
+  This has been [fixed since](#loading-rows-ahead-with-one-worker).
 - **Without `order_by`, purges still read whole rows.** Reading only the key was tried and
   was far slower for spread-out rows: 17 s instead of 6 s with 1 GB, and 71 s instead of 8 s
   with 128 MB. MySQL's plans show that it can then prefer the date index and sort the keys,
   so the table is no longer read in order before the deletes.
+
+### Loading rows ahead with one worker
+
+Purges with `order_by` that read only the index leave it to the deletes to load the rows. With
+one worker that happens one row after the other. Timing the steps of the spread-out purge with
+1 GB on a slow machine showed it, in five runs each: reading took 5 to 11 s and deleting 18 to
+44 s. With whole rows, reading took 22 to 28 s and deleting 7 to 10 s, at the same time.
+
+So while one worker deletes a chunk, a second connection now reads half of its rows by key,
+starting from the other end. It does this only when it can help:
+
+- with one worker, because several already load rows at the same time;
+- when the keys are integers and at least 100 apart on average, because rows that are stored
+  together share pages. For the oldest 10%, loading them ahead made the purge slower;
+- when MySQL's buffer pool has at least 256 MB. With 128 MB there was no clear gain: 22.8 s
+  against 20.9 s in one benchmark, and 19 s against 14 to 22 s in another.
+
+Medians of eight runs. "Whole rows" is the version from before the changes above, "keys only" the
+one after them, and "now" loads rows ahead. Compare only within a group of columns.
+
+| Job and setup | 1 GB, whole rows | 1 GB, keys only | 1 GB, now | 256 MB, whole rows | 256 MB, keys only | 256 MB, now |
+|---|---|---|---|---|---|---|
+| **Purge, oldest 10%** | | | | | | |
+| date index | 6.4 s (5.9 to 6.9) | 6.3 s (6.1 to 7.0) | 6.2 s (6.0 to 7.7) | 8.2 s (7.5 to 8.9) | 8.2 s (7.5 to 8.4) | 8.2 s (7.9 to 8.9) |
+| date index, 4 workers | | 3.2 s (3.0 to 3.4) | 3.3 s (3.1 to 5.3) | | 4.4 s (4.2 to 4.6) | 4.4 s (4.2 to 4.6) |
+| default options | | 11.3 s (10.8 to 12.7) | 11.2 s (10.7 to 11.5) | | 12.4 s (12.0 to 13.4) | 12.3 s (12.0 to 12.6) |
+| default options, 4 workers | | 9.3 s (8.3 to 9.8) | 9.8 s (8.9 to 10.2) | | 11.5 s (10.6 to 11.6) | 11.5 s (10.7 to 11.7) |
+| **Purge, 1% spread out** | | | | | | |
+| date index | 8.1 s (8.0 to 8.3) | 8.0 s (7.8 to 8.3) | 5.2 s (5.1 to 5.6) | 13.8 s (13.1 to 14.6) | 14.2 s (13.8 to 14.7) | 11.6 s (11.4 to 11.7) |
+| date index, 4 workers | | 3.0 s (3.0 to 3.2) | 3.0 s (3.0 to 3.1) | | 10.8 s (10.5 to 11.2) | 10.6 s (10.1 to 11.2) |
+| default options | | 6.2 s (6.0 to 6.9) | 6.2 s (6.0 to 7.2) | | 7.7 s (7.4 to 8.4) | 7.7 s (7.5 to 9.0) |
+| default options, 4 workers | | 6.1 s (6.0 to 6.2) | 6.1 s (5.9 to 6.2) | | 7.6 s (7.4 to 8.2) | 7.6 s (7.3 to 8.1) |
+
+- **One worker on spread-out rows now takes 35% less time than with keys only at 1 GB,** and 19%
+  less at 256 MB. The slowest run beat the fastest one of both earlier versions.
+- **The other setups send the same queries as before,** apart from one at the start with one
+  worker and `order_by`. The ranges of their times overlap.
+- **With 128 MB nothing changes.** Both versions then take either about 18 s or about 25 s for
+  the spread-out rows. In 16 runs each, the slow case came up 7 times before and 8 times now, and
+  the means were 21.1 and 21.4 s.
+- **How much was lost before varies between benchmarks.** The 13% above did not show up here. On
+  two faster machines, one benchmark had no loss either (4.3 s and 4.2 s), but the other had 17%
+  (4.3 s and 5.0 s, three runs each).
+- **The order of the runs matters.** Deleting and restoring the rows makes the table alternate
+  between two layouts, which differ by up to 60 MB in what a purge reads. With an even number of
+  setups, as in the table before this one, each setup always gets the same layout. Differences of
+  a few percent there may come from that. This benchmark gave every setup both layouts equally
+  often.
+- **Not tested:** keys that are not integers, which are never loaded ahead, other chunk sizes,
+  and a key that is not the primary key, where loading ahead may not help.
 
 ### Against four pt-archiver processes, with 1 GB
 
@@ -392,6 +442,7 @@ Purges used about 30 MB before and after. The Parquet files have the same size a
 this table. With 20 kB of text in each row they were 1.4% larger in a separate test.
 
 All 592 runs behind this section finished, and none lost, duplicated or wrongly deleted a row.
+Neither did any of the 1,280 runs behind the part about loading rows ahead.
 
 ## Why the date index was slower for spread-out rows
 

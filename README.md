@@ -165,21 +165,26 @@ eligible rows in a 5-million-row table larger than MySQL's memory took:
 | 10%, spread out | **3.8 s** | 71.9 s |
 
 So for spread-out rows, use `order_by` only when a very small share matches. At 1% it was
-also the faster way once MySQL had 1 GB of memory and the job had four workers.
+also the faster way to purge once MySQL had 1 GB of memory, most of all with four workers.
 
 **Purges with `order_by` gain more from `workers` than from `readers`,** if MySQL has enough
 memory for the pages that the job touches. They read only the key and `order_by` columns, and
 the deletes load the rows. If `where` also uses a column outside that index, reading has to
-load rows too, and `readers` may help; this was not measured. Purging that table took:
+load rows too, and `readers` may help; this was not measured.
+
+With one worker, a second connection helps to load rows that are spread out, if the key is an
+integer primary key and MySQL's buffer pool has at least 256 MB. It only reads, but it does add
+some load during the deletes. Purging that table took:
 
 | Matching rows | MySQL memory | Default key walk, 1 worker | `order_by`, 1 worker | `order_by`, 4 workers |
 |---|---|---|---|---|
-| Oldest 10% | 1 GB | 13.6 s | 8.8 s | **4.9 s** |
-| 1%, spread out | 1 GB | 5.9 s | 8.5 s | **3.1 s** |
+| Oldest 10% | 1 GB | 11.2 s | 6.2 s | **3.3 s** |
+| 1%, spread out | 1 GB | 6.2 s | 5.2 s | **3.0 s** |
 | Oldest 10% | 128 MB | 11.1 s | 8.0 s | **7.5 s** |
 | 1%, spread out | 128 MB | **8.0 s** | 13.3 s | 13.6 s |
 
-With 128 MB, more workers did not help with spread-out rows. They only add load there.
+The two memory sizes were measured on different machines, so compare only within a row. With
+128 MB, more workers did not help with spread-out rows. They only add load there.
 
 **Archives of spread-out rows with `order_by` need both.** With 4 workers and 1 GB, going
 from one reader to four cut an archive of 1% from 7.5 s to 4.7 s
