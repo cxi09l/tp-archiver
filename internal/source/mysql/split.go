@@ -131,7 +131,7 @@ func toUint(v any) (uint64, bool) {
 // " DESC". It is nil when there are no rows. With OrderBy only matching rows
 // count, because the index usually leads straight to them.
 func (s *Source) edge(ctx context.Context, suffix string) (any, error) {
-	q := "SELECT " + s.order("") + " FROM " + quote(s.cfg.Table)
+	q := "SELECT " + s.fields(s.order(""), false) + " FROM " + quote(s.cfg.Table)
 	if s.cfg.OrderBy != "" && s.cfg.Where != "" {
 		q += " WHERE (" + s.cfg.Where + ")"
 	}

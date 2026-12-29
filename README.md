@@ -60,8 +60,51 @@ primary key `my_row_id`.
 - MariaDB keeps deleted rows of a system-versioned table in the table's history, with
   their `row_start` and `row_end`. The archive holds those two only if the table declares
   them as columns.
+- If `source.table` is a view, only the view's columns are archived, but the delete removes
+  the whole row of the table behind it.
+
+**A job stops with an error at text that does not convert to Unicode exactly.** The error
+names the column, and the chunk with that row is not archived or deleted. This can happen
+in every mode, but only with older character sets such as `gbk`, `big5`, `cp932`, `euckr`,
+`cp1251` and `ascii`. A purge with `order_by` checks only the `key` and `order_by` columns,
+because it reads no others. The check made reading two to four times slower in a small test,
+by a few microseconds per row. The UTF-8 and UTF-16 character sets and `latin1` are not
+affected and are read without it.
+
+- Some stored codes have no Unicode character, and the server would return `?` or `�` for
+  them. Correct those rows, or leave them out with `where`. In the `key` or `order_by`
+  column they have to be corrected, because the job also reads positions in the table from
+  rows that `where` leaves out.
+- Some characters have two codes, for example `≒` in `cp932`. In the `key` or `order_by`
+  column only the code that the server converts back to is accepted, because the other one
+  could select a different row. In other columns both are archived as the same character,
+  and the archive does not show which code was stored.
+
+Do not change the table's columns while a job runs.
 
 Do not run the same job twice at the same time. The Helm chart prevents this.
+
+### Options in the MySQL DSN
+
+The DSN needs no options. Some would change values as they are read, so that the archive
+differs from the deleted row. This applies to the replica's DSN too:
+
+| Option | What happens |
+|---|---|
+| `parseTime`, `interpolateParams`, `tinyInt1IsBool`, `columnsWithAlias` | Overridden: always off. `loc` and `timeTruncate` then have no effect. |
+| `charset`, `collation`, `character_set_client`, `character_set_connection`, `character_set_results` | The job stops with an error unless the connection uses `utf8mb4`. |
+| `sql_mode` with `PAD_CHAR_TO_FULL_LENGTH` | The job stops with an error. |
+| `transaction_isolation` (or `tx_isolation`) set to `READ-UNCOMMITTED`, or written with `@@` and no scope | The job stops with an error. |
+| `autocommit=0` | The job stops with an error. |
+| `system_versioning_asof` (MariaDB) | The job stops with an error unless it is `DEFAULT`. |
+
+The refused settings are checked on the server for every connection, so its own
+configuration can cause these errors as well.
+
+Other options are passed on, including `time_zone`. TIMESTAMP values are archived as local
+time in the session's time zone, and the archive does not record which one that was. Add
+`time_zone=%27%2B00:00%27` to the DSN to archive them in UTC. That also changes how dates
+in `where` are compared with them.
 
 ## Avoiding slow primary-key scans
 

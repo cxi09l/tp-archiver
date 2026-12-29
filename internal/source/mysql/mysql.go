@@ -8,11 +8,11 @@
 package mysql
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -64,10 +64,16 @@ type Source struct {
 	// windowEnd is the last key of the current scan window, or nil if the
 	// next read has to find a new one.
 	windowEnd any
-	// invisible are the columns that SELECT * leaves out, as last listed.
-	invisible []string
-	// hiddenKey says that one of them is a primary key the server does not list.
+	// columns are those of the table, as last described.
+	columns []column
+	// checked says that text in some columns has to be checked, see fields.
+	checked bool
+	// hiddenKey says that one of the columns is a primary key that the server
+	// does not list.
 	hiddenKey bool
+	// keyParam stands for a key in a delete. It is set once, because rows are
+	// deleted while a reader may be replacing columns.
+	keyParam string
 	// fits is how many rows like the last ones fit in MaxChunkBytes, or zero
 	// before the first read. All parts share it.
 	fits *atomic.Int64
@@ -104,12 +110,18 @@ func (s *Source) prepare(ctx context.Context) error {
 			return err
 		}
 	}
+	if _, err := s.refresh(ctx); err != nil {
+		return err
+	}
 	if s.hiddenKey, err = s.hidesKey(ctx); err != nil {
 		return err
 	}
-	if s.invisible, err = s.invisibleColumns(ctx); err != nil {
-		return err
+	if s.hiddenKey {
+		if _, err := s.refresh(ctx); err != nil {
+			return err
+		}
 	}
+	s.keyParam = s.param(s.cfg.Key)
 	if !s.cfg.Deletes {
 		return nil
 	}
@@ -119,7 +131,7 @@ func (s *Source) prepare(ctx context.Context) error {
 	}
 	if !remembersAutoIncrement(version) {
 		key := quote(s.cfg.Key)
-		last, err := s.query(ctx, "SELECT "+key+" FROM "+quote(s.cfg.Table)+" ORDER BY "+key+" DESC LIMIT 1", nil)
+		last, err := s.query(ctx, "SELECT "+s.fields(key, false)+" FROM "+quote(s.cfg.Table)+" ORDER BY "+key+" DESC LIMIT 1", nil)
 		if err != nil {
 			return err
 		}
@@ -145,15 +157,10 @@ func remembersAutoIncrement(version string) bool {
 }
 
 func connect(ctx context.Context, dsn string) (*sql.DB, error) {
-	cfg, err := parseDSN(dsn)
+	db, err := open(dsn)
 	if err != nil {
 		return nil, err
 	}
-	conn, err := mysql.NewConnector(cfg)
-	if err != nil {
-		return nil, errDSN // err can repeat parts of the DSN
-	}
-	db := sql.OpenDB(conn)
 	// Every reader and worker should keep its connection between queries. The
 	// default is to keep two.
 	db.SetMaxIdleConns(64)
@@ -191,8 +198,9 @@ func (s *Source) between(after, through any) (conds []string, args []any, err er
 		conds = append(conds, orderConds...)
 		args = append(args, pos[0], pos[0], pos[1])
 	}
-	add(after, key+" > ?", col+" >= ?", "("+col+" > ? OR "+key+" > ?)")
-	add(through, key+" <= ?", col+" <= ?", "("+col+" < ? OR "+key+" <= ?)")
+	k, c := s.param(s.cfg.Key), s.param(s.cfg.OrderBy)
+	add(after, key+" > "+k, col+" >= "+c, "("+col+" > "+c+" OR "+key+" > "+k+")")
+	add(through, key+" <= "+k, col+" <= "+c, "("+col+" < "+c+" OR "+key+" <= "+k+")")
 	return conds, args, err
 }
 
@@ -213,7 +221,7 @@ func (s *Source) selectQuery(cursor, through any, limit int) (string, []any, err
 		conds = append(conds, "("+s.cfg.Where+")")
 	}
 	if s.keepFrom != nil {
-		conds = append(conds, quote(s.cfg.Key)+" < ?")
+		conds = append(conds, quote(s.cfg.Key)+" < "+s.param(s.cfg.Key))
 		args = append(args, s.keepFrom)
 	}
 	walk, walkArgs, err := s.between(cursor, through)
@@ -221,12 +229,15 @@ func (s *Source) selectQuery(cursor, through any, limit int) (string, []any, err
 		return "", nil, err
 	}
 	conds, args = append(conds, walk...), append(args, walkArgs...)
-	cols := "*"
-	for _, col := range s.invisible {
-		cols += ", " + quote(col)
+	list := "*"
+	for _, c := range s.columns {
+		if c.invisible {
+			list += ", " + quote(c.name)
+		}
 	}
+	cols := s.fields(list, true)
 	if s.cfg.KeysOnly {
-		cols = s.order("")
+		cols = s.fields(s.order(""), false)
 	}
 	q := "SELECT " + cols + " FROM " + quote(s.cfg.Table)
 	if len(conds) > 0 {
@@ -236,8 +247,9 @@ func (s *Source) selectQuery(cursor, through any, limit int) (string, []any, err
 }
 
 func (s *Source) deleteQuery(n int) string {
+	param := cmp.Or(s.keyParam, "?")
 	q := "DELETE FROM " + quote(s.cfg.Table) + " WHERE " + quote(s.cfg.Key) +
-		" IN (?" + strings.Repeat(",?", n-1) + ")"
+		" IN (" + param + strings.Repeat(","+param, n-1) + ")"
 	if s.cfg.Where != "" {
 		q += " AND (" + s.cfg.Where + ")"
 	}
@@ -252,7 +264,7 @@ func (s *Source) seek(ctx context.Context, after, through any, n int) (any, erro
 	if err != nil {
 		return nil, err
 	}
-	q := "SELECT " + s.order("") + " FROM " + quote(s.cfg.Table)
+	q := "SELECT " + s.fields(s.order(""), false) + " FROM " + quote(s.cfg.Table)
 	if len(conds) > 0 {
 		q += " WHERE " + strings.Join(conds, " AND ")
 	}
@@ -284,33 +296,14 @@ func (s *Source) lastCursor(c *core.Chunk) (any, error) {
 // key. It cannot be changed.
 const generatedKey = "my_row_id"
 
-// invisibleColumns lists the columns that SELECT * leaves out. MariaDB's
-// implicit row_start and row_end are not among them. They stay in the table's
-// history when the row is deleted.
-func (s *Source) invisibleColumns(ctx context.Context) ([]string, error) {
-	listed, err := s.query(ctx, "SHOW COLUMNS FROM "+quote(s.cfg.Table)+" WHERE Extra LIKE '%INVISIBLE%'", nil)
-	if err != nil {
-		return nil, fmt.Errorf("list invisible columns: %w", err)
-	}
-	var cols []string
-	for _, row := range listed.Rows {
-		cols = append(cols, fmt.Sprint(row[0]))
-	}
-	if s.hiddenKey && !slices.Contains(cols, generatedKey) {
-		cols = append([]string{generatedKey}, cols...)
-	}
-	return cols, nil
-}
-
 // hidesKey reports whether the table has a generated primary key that the
 // server does not list, because show_gipk_in_create_table_and_information_schema
 // is off.
 func (s *Source) hidesKey(ctx context.Context) (bool, error) {
-	listed, err := s.query(ctx, "SHOW COLUMNS FROM "+quote(s.cfg.Table)+" WHERE Field = '"+generatedKey+"'", nil)
-	if err != nil || listed.Len() > 0 {
-		return false, err
+	if hasColumn(s.columns, generatedKey) {
+		return false, nil
 	}
-	err = s.selectNothing(ctx, generatedKey)
+	err := s.selectNothing(ctx, generatedKey)
 	if serverError(err, 1054) || err != nil && s.cfg.Purge {
 		return false, nil
 	}
@@ -333,8 +326,11 @@ func (s *Source) checkGrants(ctx context.Context) error {
 }
 
 func (s *Source) selectNothing(ctx context.Context, col string) error {
-	_, err := s.query(ctx, "SELECT "+quote(col)+" FROM "+quote(s.cfg.Table)+" LIMIT 0", nil)
-	return err
+	rows, err := s.db.QueryContext(ctx, "SELECT "+quote(col)+" FROM "+quote(s.cfg.Table)+" LIMIT 0")
+	if err != nil {
+		return err
+	}
+	return rows.Close()
 }
 
 // serverError reports whether err is the MySQL error with this number. 1054 is
@@ -345,9 +341,9 @@ func serverError(err error, number uint16) bool {
 }
 
 // readRows reads one chunk with all columns of the table, and returns its
-// estimated size. The table can change during a run, so it lists the invisible
-// columns after reading, and reads again if they are not the ones it asked for.
-// Listing them only before would miss a column that is added in between.
+// estimated size. The table can change during a run, so it describes the table
+// after reading, and reads again if the query was built for other columns.
+// Describing it only before would miss a column that is added in between.
 func (s *Source) readRows(ctx context.Context, cursor, through any, limit int) (*core.Chunk, int, error) {
 	for {
 		q, args, err := s.selectQuery(cursor, through, limit)
@@ -358,14 +354,13 @@ func (s *Source) readRows(ctx context.Context, cursor, through any, limit int) (
 		if s.cfg.KeysOnly || err != nil && !serverError(err, 1054) || err == nil && chunk.Len() == 0 {
 			return chunk, size, err
 		}
-		cols, listErr := s.invisibleColumns(ctx)
+		changed, listErr := s.refresh(ctx)
 		if listErr != nil {
 			return nil, 0, listErr
 		}
-		if slices.Equal(cols, s.invisible) {
+		if !changed {
 			return chunk, size, err
 		}
-		s.invisible = cols
 	}
 }
 
@@ -446,7 +441,7 @@ func position(c *core.Chunk, name string) (int, error) {
 	return 0, fmt.Errorf("column %q not found", name)
 }
 
-// query reads a whole result.
+// query reads a whole result. The select list must come from fields.
 func (s *Source) query(ctx context.Context, q string, args []any) (*core.Chunk, error) {
 	chunk, _, err := s.queryUpTo(ctx, q, args, 0)
 	return chunk, err
@@ -467,6 +462,10 @@ func (s *Source) queryUpTo(ctx context.Context, q string, args []any, maxBytes i
 	if err != nil {
 		return nil, 0, err
 	}
+	var changed sql.NullInt64 // the column that fields added
+	if s.checked {
+		types = types[:len(types)-1]
+	}
 	chunk := &core.Chunk{Columns: make([]core.Column, len(types))}
 	cells, ptrs := make([]cell, len(types)), make([]any, len(types))
 	for i, t := range types {
@@ -475,9 +474,15 @@ func (s *Source) queryUpTo(ctx context.Context, q string, args []any, maxBytes i
 		cells[i].kind = kind
 		ptrs[i] = &cells[i]
 	}
+	if s.checked {
+		ptrs = append(ptrs, &changed)
+	}
 	size := 0
 	for rows.Next() {
 		if err := rows.Scan(ptrs...); err != nil {
+			return nil, 0, err
+		}
+		if err := s.checkText(changed); err != nil {
 			return nil, 0, err
 		}
 		vals := make([]any, len(types))
@@ -586,7 +591,7 @@ func convert(v any, kind core.Kind) (any, error) {
 		return []byte(text), nil
 	}
 	if !utf8.ValidString(text) {
-		return nil, errors.New("text is not valid UTF-8; set charset=utf8mb4 in the DSN")
+		return nil, errors.New("the stored text is not valid UTF-8, so it cannot be archived unchanged")
 	}
 	return text, nil
 }

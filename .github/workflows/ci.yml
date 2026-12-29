@@ -39,6 +39,32 @@ jobs:
           --ignore github.com/tupora/tp-archiver
           --disallowed_types=forbidden,restricted
 
+  # Servers differ in how they compare keys and convert text. MySQL 8.4 does not
+  # show every problem that these tests cover.
+  exact:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["mysql:5.7", "mariadb:10.6", "mariadb:11.8"]
+    services:
+      mysql:
+        image: ${{ matrix.image }}
+        env:
+          MYSQL_ROOT_PASSWORD: test
+          MYSQL_DATABASE: test
+        ports: ["3306:3306"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Wait for the server
+        run: timeout 120 sh -c 'until mysql -h127.0.0.1 -uroot -ptest -e "SELECT VERSION()" test; do sleep 2; done'
+      - run: go test ./internal/source/mysql -run TestExact
+        env:
+          TP_TEST_MYSQL_DSN: root:test@tcp(127.0.0.1:3306)/test
+
   package:
     runs-on: ubuntu-latest
     steps:
