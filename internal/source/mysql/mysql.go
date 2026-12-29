@@ -8,6 +8,7 @@
 package mysql
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -42,6 +43,9 @@ type Config struct {
 	// auto-increment counter at restart, the row with the highest key is then
 	// left alone, because deleting it could cause its key to be used again.
 	Deletes bool
+	// Purge says that no copy of the rows is kept, so it does not matter if
+	// some columns cannot be read.
+	Purge bool
 	// KeysOnly reads only the columns that rows are walked by, which is enough
 	// to delete them.
 	KeysOnly bool
@@ -60,9 +64,13 @@ type Source struct {
 	// windowEnd is the last key of the current scan window, or nil if the
 	// next read has to find a new one.
 	windowEnd any
-	columns   []column
+	// columns are those of the table, as last described.
+	columns []column
 	// checked says that text in some columns has to be checked, see fields.
 	checked bool
+	// keyParam stands for a key in a delete. It is set once, because rows are
+	// deleted while a reader may be replacing columns.
+	keyParam string
 	// fits is how many rows like the last ones fit in MaxChunkBytes, or zero
 	// before the first read. All parts share it.
 	fits *atomic.Int64
@@ -94,9 +102,10 @@ func (s *Source) prepare(ctx context.Context) error {
 			return fmt.Errorf("replica: %w", err)
 		}
 	}
-	if err := s.describe(ctx); err != nil {
+	if _, err := s.refresh(ctx); err != nil {
 		return err
 	}
+	s.keyParam = s.param(s.cfg.Key)
 	if !s.cfg.Deletes {
 		return nil
 	}
@@ -204,7 +213,14 @@ func (s *Source) selectQuery(cursor, through any, limit int) (string, []any, err
 		return "", nil, err
 	}
 	conds, args = append(conds, walk...), append(args, walkArgs...)
-	cols := s.fields("*", true)
+	list := "*"
+	for _, c := range s.columns {
+		// A purge keeps no copy, and its user may have no right to read them all.
+		if c.invisible && (!s.cfg.Purge || s.walkedBy(c.name)) {
+			list += ", " + quote(c.name)
+		}
+	}
+	cols := s.fields(list, true)
 	if s.cfg.KeysOnly {
 		cols = s.fields(s.order(""), false)
 	}
@@ -216,7 +232,7 @@ func (s *Source) selectQuery(cursor, through any, limit int) (string, []any, err
 }
 
 func (s *Source) deleteQuery(n int) string {
-	param := s.param(s.cfg.Key)
+	param := cmp.Or(s.keyParam, "?")
 	q := "DELETE FROM " + quote(s.cfg.Table) + " WHERE " + quote(s.cfg.Key) +
 		" IN (" + param + strings.Repeat(","+param, n-1) + ")"
 	if s.cfg.Where != "" {
@@ -261,6 +277,80 @@ func (s *Source) lastCursor(c *core.Chunk) (any, error) {
 	return []any{last[orderIdx], last[keyIdx]}, nil
 }
 
+// generatedKey is the name that MySQL gives to a generated invisible primary
+// key. It cannot be changed.
+const generatedKey = "my_row_id"
+
+// hidesKey reports whether a table without a listed my_row_id has a generated
+// primary key after all. The server does not list it when
+// show_gipk_in_create_table_and_information_schema is off.
+func (s *Source) hidesKey(ctx context.Context) (bool, error) {
+	err := s.selectNothing(ctx, generatedKey)
+	if serverError(err, 1054) || err != nil && s.cfg.Purge {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// checkGrants makes sure that the user may read the whole table. MySQL does not
+// list the columns that a user has no rights to, so the archive would lack
+// them. Asked for a column that does not exist, the server only says so if the
+// user may read every column.
+func (s *Source) checkGrants(ctx context.Context) error {
+	err := s.selectNothing(ctx, "tp_archiver_no_such_column")
+	if serverError(err, 1054) {
+		return nil
+	}
+	if serverError(err, 1143) {
+		return fmt.Errorf("some columns may be hidden from this user; grant it SELECT on the whole table, not on single columns: %w", err)
+	}
+	return err
+}
+
+func (s *Source) selectNothing(ctx context.Context, col string) error {
+	rows, err := s.db.QueryContext(ctx, "SELECT "+quote(col)+" FROM "+quote(s.cfg.Table)+" LIMIT 0")
+	if err != nil {
+		return err
+	}
+	return rows.Close()
+}
+
+// serverError reports whether err is the MySQL error with this number. 1054 is
+// an unknown column, and 1143 a column that the user may not read.
+func serverError(err error, number uint16) bool {
+	var myErr *mysql.MySQLError
+	return errors.As(err, &myErr) && myErr.Number == number
+}
+
+// readRows reads one chunk with all columns of the table, and returns its
+// estimated size. The table can change during a run, so it describes the table
+// after reading, and reads again if the query was built for other columns.
+// Describing it only before would miss a column that is added in between.
+func (s *Source) readRows(ctx context.Context, cursor, through any, limit int) (*core.Chunk, int, error) {
+	for {
+		q, args, err := s.selectQuery(cursor, through, limit)
+		if err != nil {
+			return nil, 0, err
+		}
+		chunk, size, err := s.queryUpTo(ctx, q, args, s.cfg.MaxChunkBytes)
+		if s.cfg.KeysOnly || err != nil && !serverError(err, 1054) || err == nil && chunk.Len() == 0 {
+			return chunk, size, err
+		}
+		changed, listErr := s.refresh(ctx)
+		if listErr != nil {
+			return nil, 0, listErr
+		}
+		if changed {
+			continue
+		}
+		if err == nil && !s.cfg.Purge && len(chunk.Columns) != len(s.columns) {
+			return nil, 0, fmt.Errorf("read %d columns of a table that has %d, so the rows cannot be archived safely; were its columns changed just now?",
+				len(chunk.Columns), len(s.columns))
+		}
+		return chunk, size, err
+	}
+}
+
 // ReadChunk implements core.Reader.
 func (s *Source) ReadChunk(ctx context.Context, cursor any, limit int) (*core.Chunk, error) {
 	if s.finished {
@@ -284,11 +374,7 @@ func (s *Source) ReadChunk(ctx context.Context, cursor any, limit int) (*core.Ch
 	if fits := s.fits.Load(); maxBytes > 0 && fits > 0 {
 		limit = int(min(int64(limit), fits))
 	}
-	q, args, err := s.selectQuery(cursor, through, limit)
-	if err != nil {
-		return nil, err
-	}
-	chunk, size, err := s.queryUpTo(ctx, q, args, maxBytes)
+	chunk, size, err := s.readRows(ctx, cursor, through, limit)
 	if err != nil {
 		return nil, err
 	}

@@ -28,6 +28,27 @@ func (e *rowRecorder) Encode(c *core.Chunk) ([]byte, error) {
 	return e.JSONL.Encode(c)
 }
 
+// TestExactEnumDuringRun changes the column that rows are walked by to an ENUM
+// or SET after a job has started.
+func TestExactEnumDuringRun(t *testing.T) {
+	for _, typ := range []string{"ENUM", "SET"} {
+		t.Run(typ, func(t *testing.T) {
+			ctx := context.Background()
+			_, dsn, exec := exactTable(t, "id INT PRIMARY KEY, v VARCHAR(10) NOT NULL, KEY (v)")
+			exec("INSERT INTO tp_test_exact VALUES (1, 'new'), (2, 'done'), (3, 'archived')")
+			s := openExact(t, Config{DSN: dsn, Key: "id", OrderBy: "v"})
+			c, err := s.ReadChunk(ctx, nil, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			exec("ALTER TABLE tp_test_exact MODIFY v " + typ + "('new','done','archived') NOT NULL")
+			if c, err := s.ReadChunk(ctx, c.Cursor, 1); err == nil || !strings.Contains(err.Error(), "ENUM or SET") {
+				t.Fatalf("got the chunk %v and the error %v", c, err)
+			}
+		})
+	}
+}
+
 // TestExactEnumWalk checks that a table is not walked by an ENUM or SET column.
 // The server sorts those by member number and compares them with text by
 // alphabet, so a walk would leave rows out without an error. The members here
