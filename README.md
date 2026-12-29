@@ -82,8 +82,8 @@ Jobs run in UTC, whatever the server's time zone is:
   time, comparing it with them is off by the difference. In zones behind UTC, such as those
   in the Americas, **the job then takes rows that are hours too new**.
 - **Dates written in `where` are compared with TIMESTAMP columns as UTC.** In zones ahead of
-  UTC, such as those in Asia, `ts < '2024-01-01'` takes rows up to hours newer than midnight
-  local time.
+  UTC, such as those in Asia, `ts < '2024-01-01'` also takes rows from the first hours after
+  midnight local time.
 
 If your `where` conditions mean local time, set that time zone in the DSN, for example
 `time_zone=%27-05:00%27`. TIMESTAMP values are then archived in that zone, and the archive
