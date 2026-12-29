@@ -147,6 +147,7 @@ func runJob(ctx context.Context, j config.Job, dryRun bool, log *slog.Logger) (c
 		Mode:       core.Mode(j.Mode),
 		ChunkSize:  j.ChunkSize,
 		Workers:    j.Workers,
+		Readers:    j.Readers,
 		Sleep:      time.Duration(j.Sleep),
 		MaxLag:     time.Duration(j.MaxLag),
 		MaxRunTime: time.Duration(j.MaxRunTime),

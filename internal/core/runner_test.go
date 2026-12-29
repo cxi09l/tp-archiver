@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -24,6 +25,8 @@ type memSource struct {
 	// failAfterDelete reports an error once the rows are already gone, like a
 	// connection that drops before the server's reply arrives.
 	failAfterDelete bool
+	// onRead, if set, is called before a part is read, with its first key.
+	onRead func(first int64) error
 }
 
 func newMemSource(n int) *memSource {
@@ -35,16 +38,22 @@ func newMemSource(n int) *memSource {
 }
 
 func (s *memSource) ReadChunk(_ context.Context, cursor any, limit int) (*core.Chunk, error) {
+	return s.read(cursor, 0, math.MaxInt64, limit)
+}
+
+// read returns rows with keys after the cursor, or after if there is none, and
+// up to through.
+func (s *memSource) read(cursor any, after, through int64, limit int) (*core.Chunk, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c := &core.Chunk{Columns: []core.Column{{Name: "id", Kind: core.KindInt}}}
 	if cursor == nil {
 		// Start with an empty window, which must not end the run.
-		c.Cursor = int64(0)
+		c.Cursor = after
 		return c, nil
 	}
 	for _, k := range s.keys {
-		if k > cursor.(int64) && c.Len() < limit {
+		if k > cursor.(int64) && k <= through && c.Len() < limit {
 			c.Rows = append(c.Rows, []any{k})
 			c.Keys = append(c.Keys, k)
 			c.Cursor = k
@@ -128,6 +137,21 @@ func runner(src core.Source, sink core.Sink, mode core.Mode) *core.Runner {
 	}
 }
 
+// setups are the ways of running a job that must all be equally safe.
+var setups = []setup{{1, 1}, {4, 1}, {1, 4}, {4, 4}}
+
+type setup struct{ workers, readers int }
+
+func (su setup) runner(src core.Source, sink core.Sink, mode core.Mode) *core.Runner {
+	r := runner(src, sink, mode)
+	r.Options.Workers, r.Options.Readers = su.workers, su.readers
+	return r
+}
+
+// otherSetup returns a setup with another number of readers than setup i, to
+// resume a job with.
+func otherSetup(i int) setup { return setups[(i+2)%len(setups)] }
+
 // archived returns the distinct rows found in the archive, and the total.
 func archived(t *testing.T, dir string) (distinct map[string]bool, total int) {
 	t.Helper()
@@ -150,20 +174,19 @@ func archived(t *testing.T, dir string) (distinct map[string]bool, total int) {
 }
 
 func TestArchiveMovesEveryRow(t *testing.T) {
-	for _, workers := range []int{1, 4} {
+	for _, su := range setups {
 		sink, dir := newSink(t)
 		src := newMemSource(95)
-		r := runner(src, sink, core.ModeArchive)
-		r.Options.Workers = workers
-		st, err := r.Run(context.Background())
+		st, err := su.runner(src, sink, core.ModeArchive).Run(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
-		if st.Status != core.StatusCompleted || st.Rows != 95 || st.Deleted != 95 || st.NextSeq != 10 {
-			t.Fatalf("%d workers: unexpected state: %+v", workers, st)
+		// Several readers end a chunk where their part ends, so they make more.
+		if st.Status != core.StatusCompleted || st.Rows != 95 || st.Deleted != 95 || su.readers == 1 && st.NextSeq != 10 {
+			t.Fatalf("%+v: unexpected state: %+v", su, st)
 		}
 		if rows, total := archived(t, dir); len(src.keys) != 0 || len(rows) != 95 || total != 95 {
-			t.Fatalf("%d workers: %d rows left, %d archived (%d distinct)", workers, len(src.keys), total, len(rows))
+			t.Fatalf("%+v: %d rows left, %d archived (%d distinct)", su, len(src.keys), total, len(rows))
 		}
 		if _, err := os.Stat(filepath.Join(dir, "job", "chunk-00000009.manifest.json")); err != nil {
 			t.Fatalf("missing manifest: %v", err)
@@ -189,42 +212,39 @@ func TestArchiveRescansFromStartOnNextRun(t *testing.T) {
 }
 
 func TestCrashAfterDeleteNeverLosesRows(t *testing.T) {
-	for _, workers := range []int{1, 4} {
+	for i, su := range setups {
 		sink, dir := newSink(t)
 		src := newMemSource(95)
 		src.failAfterDelete = true
-		r := runner(src, sink, core.ModeArchive)
-		r.Options.Workers = workers
-		if _, err := r.Run(context.Background()); err == nil {
+		if _, err := su.runner(src, sink, core.ModeArchive).Run(context.Background()); err == nil {
 			t.Fatal("expected the injected failure")
 		}
 		src.failAfterDelete = false
-		if _, err := runner(src, sink, core.ModeArchive).Run(context.Background()); err != nil {
+		if _, err := otherSetup(i).runner(src, sink, core.ModeArchive).Run(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 		if rows, _ := archived(t, dir); len(rows) != 95 {
-			t.Fatalf("%d workers: archive holds %d distinct rows, want 95", workers, len(rows))
+			t.Fatalf("%+v: archive holds %d distinct rows, want 95", su, len(rows))
 		}
 	}
 }
 
 // Wherever storage fails, every row must still be in the source or the archive.
 func TestStorageFailureNeverLosesRows(t *testing.T) {
-	for _, workers := range []int{1, 4} {
+	for i, su := range setups {
 		for failOn := 2; failOn <= 30; failOn++ {
 			sink, dir := newSink(t)
 			src := newMemSource(95)
-			r := runner(src, &flakySink{Sink: sink, failOn: failOn}, core.ModeArchive)
-			r.Options.Workers = workers
+			r := su.runner(src, &flakySink{Sink: sink, failOn: failOn}, core.ModeArchive)
 			if _, err := r.Run(context.Background()); err == nil {
 				t.Fatalf("put %d: expected an error", failOn)
 			}
-			if _, err := runner(src, sink, core.ModeArchive).Run(context.Background()); err != nil {
+			if _, err := otherSetup(i).runner(src, sink, core.ModeArchive).Run(context.Background()); err != nil {
 				t.Fatal(err)
 			}
 			if rows, _ := archived(t, dir); len(rows) != 95 || len(src.keys) != 0 {
-				t.Fatalf("%d workers, put %d: archive holds %d distinct rows, %d left in source",
-					workers, failOn, len(rows), len(src.keys))
+				t.Fatalf("%+v, put %d: archive holds %d distinct rows, %d left in source",
+					su, failOn, len(rows), len(src.keys))
 			}
 		}
 	}

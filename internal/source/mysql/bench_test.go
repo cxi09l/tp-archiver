@@ -352,7 +352,7 @@ func (b *bench) explain(s *Source, cursor any) string {
 	var window any
 	var err error
 	if s.cfg.ScanWindow > 0 {
-		if window, err = s.findWindow(ctx, cursor); err != nil {
+		if window, err = s.seek(ctx, cursor, nil, s.cfg.ScanWindow); err != nil {
 			b.Fatal(err)
 		}
 	}

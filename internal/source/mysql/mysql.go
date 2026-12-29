@@ -3,7 +3,8 @@
 // It has two ways of finding eligible rows. By default it walks the key in
 // bounded windows, so a query never scans more than ScanWindow keys however
 // few rows match. With OrderBy it walks a secondary index instead, reading
-// only the rows that match. Rows are deleted by key in both cases.
+// only the rows that match. Rows are deleted by key in both cases. Split
+// divides either walk between several readers.
 package mysql
 
 import (
@@ -42,7 +43,7 @@ type Config struct {
 	Deletes bool
 }
 
-// Source implements core.Source.
+// Source implements core.Splitter.
 type Source struct {
 	cfg     Config
 	db      *sql.DB
@@ -52,6 +53,12 @@ type Source struct {
 	// windowEnd is the last key of the current scan window, or nil if the
 	// next read has to find a new one.
 	windowEnd any
+
+	// A part is a copy of the Source that reads only the rows after one cursor,
+	// up to and including another. Both are nil for the whole table, and after
+	// is also nil for the first part.
+	after, through any
+	finished       bool // the part has been read to its end
 }
 
 // Open connects to the server and checks that it is reachable.
@@ -124,47 +131,64 @@ func quote(ident string) string {
 	return "`" + strings.ReplaceAll(ident, "`", "``") + "`"
 }
 
-// selectQuery builds the read for one chunk. windowEnd is ignored with OrderBy.
-func (s *Source) selectQuery(cursor, windowEnd any, limit int) (string, []any, error) {
-	key := quote(s.cfg.Key)
-	order := key
+// between builds the conditions for the rows after one cursor, up to and
+// including another. Either may be nil.
+func (s *Source) between(after, through any) (conds []string, args []any, err error) {
+	key, col := quote(s.cfg.Key), quote(s.cfg.OrderBy)
+	add := func(cursor any, keyCond string, orderConds ...string) {
+		if cursor == nil || err != nil {
+			return
+		}
+		if s.cfg.OrderBy == "" {
+			conds = append(conds, keyCond)
+			args = append(args, cursor)
+			return
+		}
+		pos, ok := cursor.([]any)
+		if !ok || len(pos) != 2 {
+			err = fmt.Errorf("invalid cursor %v", cursor)
+			return
+		}
+		// The first condition is implied by the second. It is there because
+		// MySQL can turn it into an index range.
+		conds = append(conds, orderConds...)
+		args = append(args, pos[0], pos[0], pos[1])
+	}
+	add(after, key+" > ?", col+" >= ?", "("+col+" > ? OR "+key+" > ?)")
+	add(through, key+" <= ?", col+" <= ?", "("+col+" < ? OR "+key+" <= ?)")
+	return conds, args, err
+}
+
+// order lists the columns that rows are walked by, each followed by suffix.
+func (s *Source) order(suffix string) string {
+	key := quote(s.cfg.Key) + suffix
+	if s.cfg.OrderBy == "" {
+		return key
+	}
+	return quote(s.cfg.OrderBy) + suffix + ", " + key
+}
+
+// selectQuery builds the read for one chunk.
+func (s *Source) selectQuery(cursor, through any, limit int) (string, []any, error) {
 	var conds []string
 	var args []any
 	if s.cfg.Where != "" {
 		conds = append(conds, "("+s.cfg.Where+")")
 	}
 	if s.keepFrom != nil {
-		conds = append(conds, key+" < ?")
+		conds = append(conds, quote(s.cfg.Key)+" < ?")
 		args = append(args, s.keepFrom)
 	}
-	if s.cfg.OrderBy != "" {
-		col := quote(s.cfg.OrderBy)
-		order = col + ", " + key
-		if cursor != nil {
-			pos, ok := cursor.([]any)
-			if !ok || len(pos) != 2 {
-				return "", nil, fmt.Errorf("invalid cursor %v", cursor)
-			}
-			// The first condition is implied by the second. It is there
-			// because MySQL can turn it into an index range.
-			conds = append(conds, col+" >= ?", "("+col+" > ? OR "+key+" > ?)")
-			args = append(args, pos[0], pos[0], pos[1])
-		}
-	} else {
-		if cursor != nil {
-			conds = append(conds, key+" > ?")
-			args = append(args, cursor)
-		}
-		if windowEnd != nil {
-			conds = append(conds, key+" <= ?")
-			args = append(args, windowEnd)
-		}
+	walk, walkArgs, err := s.between(cursor, through)
+	if err != nil {
+		return "", nil, err
 	}
+	conds, args = append(conds, walk...), append(args, walkArgs...)
 	q := "SELECT * FROM " + quote(s.cfg.Table)
 	if len(conds) > 0 {
 		q += " WHERE " + strings.Join(conds, " AND ")
 	}
-	return q + " ORDER BY " + order + " LIMIT ?", append(args, limit), nil
+	return q + " ORDER BY " + s.order("") + " LIMIT ?", append(args, limit), nil
 }
 
 func (s *Source) deleteQuery(n int) string {
@@ -176,36 +200,62 @@ func (s *Source) deleteQuery(n int) string {
 	return q
 }
 
-// findWindow returns the key ScanWindow places after the cursor, or nil when
-// fewer keys than that remain. It reads the key only, not the rows.
-func (s *Source) findWindow(ctx context.Context, cursor any) (any, error) {
-	key := quote(s.cfg.Key)
-	q := "SELECT " + key + " FROM " + quote(s.cfg.Table)
-	var args []any
-	if cursor != nil {
-		q += " WHERE " + key + " > ?"
-		args = append(args, cursor)
+// seek returns the cursor of the nth row after another cursor, whether or not
+// it matches, or nil when fewer rows than that remain up to through. It reads
+// only the columns that rows are walked by.
+func (s *Source) seek(ctx context.Context, after, through any, n int) (any, error) {
+	conds, args, err := s.between(after, through)
+	if err != nil {
+		return nil, err
 	}
-	q += " ORDER BY " + key + " LIMIT 1 OFFSET ?"
-	args = append(args, s.cfg.ScanWindow-1)
-
-	found, err := s.query(ctx, q, args)
+	q := "SELECT " + s.order("") + " FROM " + quote(s.cfg.Table)
+	if len(conds) > 0 {
+		q += " WHERE " + strings.Join(conds, " AND ")
+	}
+	found, err := s.query(ctx, q+" ORDER BY "+s.order("")+" LIMIT 1 OFFSET ?", append(args, n-1))
 	if err != nil || found.Len() == 0 {
 		return nil, err
 	}
-	return found.Rows[0][0], nil
+	return s.lastCursor(found)
 }
 
-// ReadChunk implements core.Source.
+// lastCursor returns the cursor of the last row in a chunk.
+func (s *Source) lastCursor(c *core.Chunk) (any, error) {
+	last := c.Rows[c.Len()-1]
+	keyIdx, err := position(c, s.cfg.Key)
+	if err != nil {
+		return nil, err
+	}
+	if s.cfg.OrderBy == "" {
+		return last[keyIdx], nil
+	}
+	orderIdx, err := position(c, s.cfg.OrderBy)
+	if err != nil {
+		return nil, err
+	}
+	return []any{last[orderIdx], last[keyIdx]}, nil
+}
+
+// ReadChunk implements core.Reader.
 func (s *Source) ReadChunk(ctx context.Context, cursor any, limit int) (*core.Chunk, error) {
+	if s.finished {
+		return nil, nil
+	}
+	if cursor == nil {
+		cursor = s.after
+	}
 	windowed := s.cfg.OrderBy == "" && s.cfg.ScanWindow > 0
 	if windowed && s.windowEnd == nil {
 		var err error
-		if s.windowEnd, err = s.findWindow(ctx, cursor); err != nil {
+		if s.windowEnd, err = s.seek(ctx, cursor, s.through, s.cfg.ScanWindow); err != nil {
 			return nil, err
 		}
 	}
-	q, args, err := s.selectQuery(cursor, s.windowEnd, limit)
+	through := s.windowEnd
+	if through == nil {
+		through = s.through
+	}
+	q, args, err := s.selectQuery(cursor, through, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -232,16 +282,9 @@ func (s *Source) ReadChunk(ctx context.Context, cursor any, limit int) (*core.Ch
 	if chunk.Len() == 0 {
 		return nil, nil
 	}
-	last := chunk.Rows[chunk.Len()-1]
-	chunk.Cursor = last[keyIdx]
-	if s.cfg.OrderBy != "" {
-		orderIdx, err := position(chunk, s.cfg.OrderBy)
-		if err != nil {
-			return nil, err
-		}
-		chunk.Cursor = []any{last[orderIdx], last[keyIdx]}
-	}
-	return chunk, nil
+	s.finished = s.through != nil && !full
+	chunk.Cursor, err = s.lastCursor(chunk)
+	return chunk, err
 }
 
 // position finds a column that rows are walked by, and checks that its values
