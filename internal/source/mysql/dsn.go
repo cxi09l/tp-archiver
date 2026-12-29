@@ -16,7 +16,7 @@ import (
 // how values arrive here, because the changed values would be archived and the
 // original rows deleted.
 func open(dsn string) (*sql.DB, error) {
-	cfg, err := parseDSN(dsn)
+	cfg, err := parseDSN(inUTC(dsn))
 	if err != nil {
 		return nil, err
 	}
@@ -46,6 +46,25 @@ func open(dsn string) (*sql.DB, error) {
 		return nil, errDSN // err can repeat parts of the DSN
 	}
 	return sql.OpenDB(checkedConnector{conn}), nil
+}
+
+// inUTC makes UTC the time zone of the session. TIMESTAMP values arrive as local
+// time, and when clocks are set back, two different times would look the same.
+//
+// The option goes before the others, so that a time zone among them wins. The
+// scope matters too: the server applies GLOBAL to the names without one that
+// follow it.
+func inUTC(dsn string) string {
+	const zone = "?@@session.time_zone=%27%2B00:00%27"
+	// This finds the options in the same way as the driver.
+	db := strings.LastIndexByte(dsn, '/')
+	if db < 0 {
+		return dsn // invalid, for the driver to report
+	}
+	if i := strings.IndexByte(dsn[db:], '?'); i >= 0 {
+		return dsn[:db+i] + zone + "&" + dsn[db+i+1:]
+	}
+	return dsn + zone
 }
 
 // checkedConnector checks every connection, because the server's configuration

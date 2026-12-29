@@ -101,10 +101,44 @@ differs from the deleted row. This applies to the replica's DSN too:
 The refused settings are checked on the server for every connection, so its own
 configuration can cause these errors as well.
 
-Other options are passed on, including `time_zone`. TIMESTAMP values are archived as local
-time in the session's time zone, and the archive does not record which one that was. Add
-`time_zone=%27%2B00:00%27` to the DSN to archive them in UTC. That also changes how dates
-in `where` are compared with them.
+Other options are passed on.
+
+### Time zones
+
+Jobs run in UTC, whatever the server's time zone is:
+
+- TIMESTAMP values are archived in UTC. DATETIME values are archived as they are stored.
+- **`NOW()` and `CURDATE()` in `where` are in UTC too.** If a DATETIME column holds local
+  time, comparing it with them is off by the difference. In zones behind UTC, such as those
+  in the Americas, **the job then takes rows that are hours too new**.
+- **Dates written in `where` are compared with TIMESTAMP columns as UTC.** In zones ahead of
+  UTC, such as those in Asia, `ts < '2024-01-01'` also takes rows from the first hours after
+  midnight local time.
+- **`CURDATE()` compared with a TIMESTAMP column means midnight UTC**, on both sides of UTC.
+  At 21:00 in a zone at -05:00, `ts < CURDATE()` takes rows up to 19 hours newer than local
+  midnight would. Comparing a TIMESTAMP column with `NOW()` is not affected.
+
+If your `where` conditions mean local time, set that time zone in the DSN, for example
+`time_zone=%27-05:00%27`. TIMESTAMP values are then archived in that zone, and the archive
+does not record which one it was.
+
+Prefer an offset like that to a zone that sets its clocks back, such as `America/New_York`.
+There, one hour a year is ambiguous: two different times are archived as the same value. Do
+not use a TIMESTAMP column as `key` or `order_by` with such a zone, because rows can be
+skipped, and rows that were not archived can be deleted.
+
+**Changing the time zone of a `copy` job whose `key` is a TIMESTAMP column** needs care. This
+includes upgrading from a version that used the server's time zone. The job resumes from a
+position saved in the old zone, so it can skip rows: 7 hours of them when going from +07:00
+to UTC. Before the next run, do one of these:
+
+- Give the job a new name.
+- While the job is not running, set only `cursor` to `null` in `<job>/state.json` in the
+  job's storage, and keep `next_seq` as it is.
+
+Either way the job copies the table again from the start, so rows it had already copied are
+archived a second time. **Never delete `state.json`**: chunk numbers would start at 0 again,
+and new files would replace older ones, which may hold the only copy of their rows.
 
 ## Avoiding slow primary-key scans
 
