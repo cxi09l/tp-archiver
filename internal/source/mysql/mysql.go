@@ -116,10 +116,15 @@ func remembersAutoIncrement(version string) bool {
 }
 
 func connect(ctx context.Context, dsn string) (*sql.DB, error) {
-	db, err := sql.Open("mysql", dsn)
+	cfg, err := parseDSN(dsn)
 	if err != nil {
 		return nil, err
 	}
+	conn, err := mysql.NewConnector(cfg)
+	if err != nil {
+		return nil, errDSN // err can repeat parts of the DSN
+	}
+	db := sql.OpenDB(conn)
 	if err := db.PingContext(ctx); err != nil {
 		db.Close()
 		return nil, err
