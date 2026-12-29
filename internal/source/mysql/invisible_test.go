@@ -163,7 +163,8 @@ func TestColumnGrants(t *testing.T) {
 		return s, c, err
 	}
 	_, c, err := read(false)
-	if err == nil || !strings.Contains(err.Error(), "may be hidden") {
+	// MariaDB 10.6 refuses SELECT * with error 1142 instead.
+	if err == nil || !strings.Contains(err.Error(), "may be hidden") && !serverError(err, 1142) {
 		t.Fatalf("got the chunk %v and the error %v", c, err)
 	}
 	t.Log(err)
