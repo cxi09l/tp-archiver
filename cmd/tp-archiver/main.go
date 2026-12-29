@@ -40,6 +40,7 @@ Exit codes: 0 success, 1 a job or command failed, 2 bad usage or config.
 `
 
 func main() {
+	limitMemory()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
 	stop()
@@ -194,6 +195,11 @@ func openSource(ctx context.Context, j config.Job) (core.Source, error) {
 			ScanWindow: c.ScanWindow,
 			Deletes:    j.Mode != "copy",
 			Purge:      j.Mode == "purge",
+			// Without order_by this makes purging slower: MySQL may then pick
+			// another index over reading the table in order, and each delete has
+			// to fetch its pages one by one.
+			KeysOnly:      j.Mode == "purge" && c.OrderBy != "",
+			MaxChunkBytes: j.MaxChunkMB << 20,
 		})
 	default:
 		return nil, fmt.Errorf("unknown source driver %q", c.Driver)

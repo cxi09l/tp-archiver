@@ -73,9 +73,9 @@ func TestInvisibleColumns(t *testing.T) {
 			want: `{"a":2,"secret":3,"id":1}`},
 		{name: "generated primary key", needs: generate, table: "(id INT, a INT, secret INT)", key: "my_row_id",
 			want: `{"id":1,"a":2,"secret":3,"my_row_id":1}`},
-		{name: "generated primary key, another key used", needs: generate, table: "(id INT NOT NULL UNIQUE, a INT, secret INT)", key: "id",
+		{name: "generated primary key, another key used", needs: generate, table: "(id INT UNIQUE, a INT, secret INT)", key: "id",
 			want: `{"id":1,"a":2,"secret":3,"my_row_id":1}`},
-		{name: "generated primary key, hidden by the server", needs: generate, table: "(id INT NOT NULL UNIQUE, a INT, secret INT INVISIBLE)", key: "id",
+		{name: "generated primary key, hidden by the server", needs: generate, table: "(id INT UNIQUE, a INT, secret INT INVISIBLE)", key: "id",
 			param: "show_gipk_in_create_table_and_information_schema",
 			want:  `{"id":1,"a":2,"my_row_id":1,"secret":3}`},
 		{name: "visible column with the generated key's name", table: "(id INT PRIMARY KEY, a INT, secret INT, my_row_id INT DEFAULT 5)", key: "id",
@@ -125,12 +125,12 @@ func TestInvisibleColumns(t *testing.T) {
 			if tc.mode == core.ModePurge {
 				return
 			}
-			got, err := sink.Get(ctx, "job/chunk-00000000.jsonl")
-			if err != nil {
+			var got strings.Builder
+			if err := sink.Get(ctx, "job/chunk-00000000.jsonl", &got); err != nil {
 				t.Fatal(err)
 			}
-			if strings.TrimSpace(string(got)) != tc.want {
-				t.Errorf("the row was deleted, but archived as\n%swant\n%s", got, tc.want)
+			if strings.TrimSpace(got.String()) != tc.want {
+				t.Errorf("the row was deleted, but archived as\n%swant\n%s", got.String(), tc.want)
 			}
 		})
 	}

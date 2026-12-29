@@ -56,11 +56,11 @@ func statePath(job string) string { return job + "/state.json" }
 // job has never run.
 func LoadState(ctx context.Context, sink Sink, job string) (State, error) {
 	var st State
-	data, err := sink.Get(ctx, statePath(job))
-	if err != nil {
+	var data bytes.Buffer
+	if err := sink.Get(ctx, statePath(job), &data); err != nil {
 		return st, err
 	}
-	dec := json.NewDecoder(bytes.NewReader(data))
+	dec := json.NewDecoder(&data)
 	dec.UseNumber()
 	if err := dec.Decode(&st); err != nil {
 		return st, fmt.Errorf("decode state for job %q: %w", job, err)
