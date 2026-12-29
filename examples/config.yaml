@@ -10,6 +10,7 @@ jobs:
       replica_dsn_env: TP_MYSQL_REPLICA_DSN
       table: orders
       key: id # one indexed, unique column
+      # NOW() is in UTC. See "Time zones" in the README.
       where: "created_at < NOW() - INTERVAL 90 DAY"
       # Walk the index on created_at instead of the primary key, so only rows
       # in the matching range are read. Remove this line if there is no such
