@@ -53,11 +53,10 @@ that is edited between read and delete but still matches is deleted, and the arc
 holds the version that was read. Choose a `where` that selects rows nobody edits.
 
 Invisible columns are archived too, after the visible ones. That includes MySQL's generated
-primary key `my_row_id`. Two cases differ:
+primary key `my_row_id`.
 
-- Give the job's user SELECT on the whole table. If it has SELECT only on some columns,
-  MySQL 8.0 and later hide the other invisible columns from the job. They are then
-  **deleted without being archived**, and without an error.
+- The job's user needs SELECT on the whole table. MySQL hides columns from users who may
+  read only some of them, so `archive` and `copy` jobs stop with an error for such a user.
 - MariaDB keeps deleted rows of a system-versioned table in the table's history, with
   their `row_start` and `row_end`. The archive holds those two only if the table declares
   them as columns.

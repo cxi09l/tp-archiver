@@ -42,6 +42,9 @@ type Config struct {
 	// auto-increment counter at restart, the row with the highest key is then
 	// left alone, because deleting it could cause its key to be used again.
 	Deletes bool
+	// Purge says that no copy of the rows is kept, so it does not matter if
+	// some columns cannot be read.
+	Purge bool
 }
 
 // Source implements core.Splitter.
@@ -84,6 +87,11 @@ func (s *Source) prepare(ctx context.Context) error {
 	if s.cfg.ReplicaDSN != "" {
 		if s.replica, err = connect(ctx, s.cfg.ReplicaDSN); err != nil {
 			return fmt.Errorf("replica: %w", err)
+		}
+	}
+	if !s.cfg.Purge {
+		if err := s.checkGrants(ctx); err != nil {
+			return err
 		}
 	}
 	if s.hiddenKey, err = s.hidesKey(ctx); err != nil {
@@ -281,11 +289,28 @@ func (s *Source) hidesKey(ctx context.Context) (bool, error) {
 	if err != nil || listed.Len() > 0 {
 		return false, err
 	}
-	_, err = s.query(ctx, "SELECT "+quote(generatedKey)+" FROM "+quote(s.cfg.Table)+" LIMIT 0", nil)
-	if unknownColumn(err) {
+	err = s.selectNothing(ctx, generatedKey)
+	if unknownColumn(err) || err != nil && s.cfg.Purge {
 		return false, nil
 	}
 	return err == nil, err
+}
+
+// checkGrants makes sure that the user may read the whole table. MySQL does not
+// list the columns that a user has no rights to, so the archive would lack
+// them. Asked for a column that does not exist, the server only says so if the
+// user may read every column.
+func (s *Source) checkGrants(ctx context.Context) error {
+	err := s.selectNothing(ctx, "tp_archiver_no_such_column")
+	if err == nil || unknownColumn(err) {
+		return nil
+	}
+	return fmt.Errorf("check that every column can be read; the user needs SELECT on the whole table, not on single columns: %w", err)
+}
+
+func (s *Source) selectNothing(ctx context.Context, col string) error {
+	_, err := s.query(ctx, "SELECT "+quote(col)+" FROM "+quote(s.cfg.Table)+" LIMIT 0", nil)
+	return err
 }
 
 func unknownColumn(err error) bool {

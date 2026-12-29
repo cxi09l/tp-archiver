@@ -136,7 +136,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 }
 
 func runJob(ctx context.Context, j config.Job, dryRun bool, log *slog.Logger) (core.State, error) {
-	src, err := openSource(ctx, j.Source, j.Mode != "copy")
+	src, err := openSource(ctx, j)
 	if err != nil {
 		return core.State{}, err
 	}
@@ -170,7 +170,8 @@ func runJob(ctx context.Context, j config.Job, dryRun bool, log *slog.Logger) (c
 	return r.Run(ctx)
 }
 
-func openSource(ctx context.Context, c config.Source, deletes bool) (core.Source, error) {
+func openSource(ctx context.Context, j config.Job) (core.Source, error) {
+	c := j.Source
 	dsn := os.Getenv(c.DSNEnv)
 	if dsn == "" {
 		return nil, fmt.Errorf("environment variable %s is not set", c.DSNEnv)
@@ -191,7 +192,8 @@ func openSource(ctx context.Context, c config.Source, deletes bool) (core.Source
 			Where:      c.Where,
 			OrderBy:    c.OrderBy,
 			ScanWindow: c.ScanWindow,
-			Deletes:    deletes,
+			Deletes:    j.Mode != "copy",
+			Purge:      j.Mode == "purge",
 		})
 	default:
 		return nil, fmt.Errorf("unknown source driver %q", c.Driver)

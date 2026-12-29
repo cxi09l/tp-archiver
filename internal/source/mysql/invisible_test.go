@@ -104,7 +104,7 @@ func TestInvisibleColumns(t *testing.T) {
 				dsn = cfg.FormatDSN()
 			}
 
-			s, err := Open(ctx, Config{DSN: dsn, Table: "tp_test_invisible", Key: tc.key, ScanWindow: 100, Deletes: true})
+			s, err := Open(ctx, Config{DSN: dsn, Table: "tp_test_invisible", Key: tc.key, ScanWindow: 100, Deletes: true, Purge: tc.mode == core.ModePurge})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -133,6 +133,54 @@ func TestInvisibleColumns(t *testing.T) {
 				t.Errorf("the row was deleted, but archived as\n%swant\n%s", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestColumnGrants checks on MySQL that a user who may read only some columns,
+// and so cannot see that there are others, can purge but not archive.
+func TestColumnGrants(t *testing.T) {
+	ctx := context.Background()
+	db, dsn, exec := invisibleTestDB(t)
+	exec("CREATE TABLE tp_test_invisible (id INT PRIMARY KEY, a INT, secret INT INVISIBLE)")
+	exec("INSERT INTO tp_test_invisible (id, a, secret) VALUES (1, 2, 3)")
+	exec("DROP USER IF EXISTS tp_test_grants")
+	exec("CREATE USER tp_test_grants IDENTIFIED BY 'test'")
+	defer exec("DROP USER tp_test_grants")
+	exec("GRANT SELECT (id, a), DELETE ON tp_test_invisible TO tp_test_grants")
+	user, err := mysql.ParseDSN(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	user.User, user.Passwd = "tp_test_grants", "test"
+
+	read := func(purge bool) (*Source, *core.Chunk, error) {
+		s, err := Open(ctx, Config{DSN: user.FormatDSN(), Table: "tp_test_invisible", Key: "id", Deletes: true, Purge: purge})
+		if err != nil {
+			return nil, nil, err
+		}
+		t.Cleanup(func() { s.Close() })
+		c, err := s.ReadChunk(ctx, nil, 10)
+		return s, c, err
+	}
+	_, c, err := read(false)
+	if err == nil {
+		t.Fatalf("read only the columns %v, without an error", c.Columns)
+	}
+	t.Log(err)
+
+	var version string
+	if err := db.QueryRow("SELECT VERSION()").Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(version, "MariaDB") {
+		return // it does not allow SELECT * for this user
+	}
+	s, c, err := read(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.DeleteChunk(ctx, c); err != nil || n != 1 {
+		t.Fatalf("purged %d rows, %v", n, err)
 	}
 }
 
