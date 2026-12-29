@@ -50,6 +50,9 @@ func TestTimestampsAreUTC(t *testing.T) {
 		{"another option", "sql_mode=%27%27", []any{"2024-11-03 05:30:00", "2024-11-03 06:30:00"}},
 		{"time_zone", "time_zone=%27%2B07:00%27", []any{"2024-11-03 12:30:00", "2024-11-03 13:30:00"}},
 		{"time_zone, other spelling", "@@session.Time_Zone=%27%2B07:00%27", []any{"2024-11-03 12:30:00", "2024-11-03 13:30:00"}},
+		{"time_zone after another setting", "max_sort_length=1024, time_zone=%27%2B07:00%27", []any{"2024-11-03 12:30:00", "2024-11-03 13:30:00"}},
+		{"similar name", "@my_time_zone=1", []any{"2024-11-03 05:30:00", "2024-11-03 06:30:00"}},
+		{"global setting", "GLOBAL max_connections=151", []any{"2024-11-03 05:30:00", "2024-11-03 06:30:00"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, err := Open(ctx, Config{DSN: withOptions(dsn, tc.options), Table: "tp_test_zone", Key: "id", OrderBy: "at"})
@@ -80,5 +83,24 @@ func TestTimestampsAreUTC(t *testing.T) {
 				t.Errorf("got %v, want %v", got, tc.want)
 			}
 		})
+	}
+
+	var after string
+	if err := db.QueryRowContext(ctx, "SELECT @@global.time_zone").Scan(&after); err != nil || after != "America/New_York" {
+		t.Errorf("a job changed the server's time zone to %q (%v)", after, err)
+	}
+}
+
+func TestInUTC(t *testing.T) {
+	const zone = "@@session.time_zone=%27%2B00:00%27"
+	for dsn, want := range map[string]string{
+		"u:p@tcp(h:3306)/db":                 "u:p@tcp(h:3306)/db?" + zone,
+		"u:p@tcp(h:3306)/db?":                "u:p@tcp(h:3306)/db?" + zone + "&",
+		"u:p/?@unix(/tmp/s.sock)/db?a=1&b=2": "u:p/?@unix(/tmp/s.sock)/db?" + zone + "&a=1&b=2",
+		"no slash":                           "no slash",
+	} {
+		if got := inUTC(dsn); got != want {
+			t.Errorf("%s:\ngot  %s\nwant %s", dsn, got, want)
+		}
 	}
 }

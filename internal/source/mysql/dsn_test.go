@@ -79,6 +79,10 @@ func TestDSNOptions(t *testing.T) {
 		{"character_set_connection=latin1", "character_set_connection"},
 		{"sql_mode=%27PAD_CHAR_TO_FULL_LENGTH%27", "PAD_CHAR_TO_FULL_LENGTH"},
 		{"transaction_isolation=%27READ-UNCOMMITTED%27", "READ-UNCOMMITTED"},
+		// Without a scope, @@ sets it for the next transaction only.
+		{"@@transaction_isolation=%27READ-UNCOMMITTED%27", "@@transaction_isolation"},
+		{"max_sort_length=1024, @@Transaction_Isolation=%27READ-UNCOMMITTED%27", "@@transaction_isolation"},
+		{"autocommit=0", "autocommit"},
 	} {
 		t.Run(tc.options, func(t *testing.T) {
 			s, err := Open(ctx, Config{DSN: withOptions(dsn, tc.options), Table: "tp_test_dsn", Key: "id", ScanWindow: 10})
@@ -100,5 +104,39 @@ func TestDSNOptions(t *testing.T) {
 				t.Errorf("the job may start, want an error about %q", tc.refused)
 			}
 		})
+	}
+}
+
+// TestEveryConnectionIsChecked checks on MySQL that a connection opened later
+// in a run is refused when the server's settings have changed. It changes a
+// global setting while it runs. See TestArchiveIntegration.
+func TestEveryConnectionIsChecked(t *testing.T) {
+	dsn := os.Getenv("TP_TEST_MYSQL_DSN")
+	if dsn == "" {
+		t.Skip("TP_TEST_MYSQL_DSN is not set")
+	}
+	ctx := context.Background()
+	db, err := connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	first, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	var mode string
+	if err := first.QueryRowContext(ctx, "SELECT @@global.sql_mode").Scan(&mode); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.ExecContext(ctx, "SET GLOBAL sql_mode = 'PAD_CHAR_TO_FULL_LENGTH'"); err != nil {
+		t.Fatal(err)
+	}
+	defer first.ExecContext(ctx, "SET GLOBAL sql_mode = '"+mode+"'")
+
+	// The first connection is in use, so this needs another one.
+	if err := db.PingContext(ctx); err == nil || !strings.Contains(err.Error(), "PAD_CHAR_TO_FULL_LENGTH") {
+		t.Fatalf("got error %v, want one about PAD_CHAR_TO_FULL_LENGTH", err)
 	}
 }

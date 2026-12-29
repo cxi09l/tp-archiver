@@ -124,10 +124,6 @@ func connect(ctx context.Context, dsn string) (*sql.DB, error) {
 		db.Close()
 		return nil, err
 	}
-	if err := checkSession(ctx, db); err != nil {
-		db.Close()
-		return nil, err
-	}
 	return db, nil
 }
 

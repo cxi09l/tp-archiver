@@ -64,10 +64,12 @@ differs from the deleted row. This applies to the replica's DSN too:
 | `parseTime`, `interpolateParams`, `tinyInt1IsBool`, `columnsWithAlias` | Overridden: always off. `loc` and `timeTruncate` then have no effect. |
 | `charset`, `collation`, `character_set_client`, `character_set_connection`, `character_set_results` | The job stops with an error unless the connection uses `utf8mb4`. |
 | `sql_mode` with `PAD_CHAR_TO_FULL_LENGTH` | The job stops with an error. |
-| `transaction_isolation` (or `tx_isolation`) set to `READ-UNCOMMITTED` | The job stops with an error. |
+| `transaction_isolation` (or `tx_isolation`) set to `READ-UNCOMMITTED`, or written with `@@` and no scope | The job stops with an error. |
+| `autocommit=0` | The job stops with an error. |
+| `system_versioning_asof` (MariaDB) | The job stops with an error unless it is `DEFAULT`. |
 
-The last three are checked on the server when a job starts, so its own configuration can
-cause these errors as well.
+The refused settings are checked on the server for every connection, so its own
+configuration can cause these errors as well.
 
 Other options are passed on.
 
@@ -79,12 +81,18 @@ Jobs run in UTC, whatever the server's time zone is:
 - **`NOW()` and `CURDATE()` in `where` are in UTC too.** If a DATETIME column holds local
   time, comparing it with them is off by the difference. In zones behind UTC, such as those
   in the Americas, **the job then takes rows that are hours too new**.
+- **Dates written in `where` are compared with TIMESTAMP columns as UTC.** In zones ahead of
+  UTC, such as those in Asia, `ts < '2024-01-01'` takes rows up to hours newer than midnight
+  local time.
 
-If your DATETIME columns hold local time, set that time zone in the DSN, for example
-`time_zone=%27-05:00%27` or, if the server has the time zone tables,
-`time_zone=%27America%2FNew_York%27`. TIMESTAMP values are then archived in that zone, and
-the archive does not record which one it was. In a zone that sets its clocks back, one hour
-a year is ambiguous.
+If your `where` conditions mean local time, set that time zone in the DSN, for example
+`time_zone=%27-05:00%27`. TIMESTAMP values are then archived in that zone, and the archive
+does not record which one it was.
+
+Prefer an offset like that to a zone that sets its clocks back, such as `America/New_York`.
+There, one hour a year is ambiguous: two different times are archived as the same value. Do
+not use a TIMESTAMP column as `key` or `order_by` with such a zone, because rows can be
+skipped, and rows that were not archived can be deleted.
 
 ## Avoiding slow primary-key scans
 
