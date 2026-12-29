@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -41,6 +42,12 @@ type Config struct {
 	// auto-increment counter at restart, the row with the highest key is then
 	// left alone, because deleting it could cause its key to be used again.
 	Deletes bool
+	// KeysOnly reads only the columns that rows are walked by, which is enough
+	// to delete them.
+	KeysOnly bool
+	// MaxChunkBytes ends a chunk early when its values take about this much
+	// memory. A chunk always has at least one row. Zero disables.
+	MaxChunkBytes int
 }
 
 // Source implements core.Splitter.
@@ -53,6 +60,9 @@ type Source struct {
 	// windowEnd is the last key of the current scan window, or nil if the
 	// next read has to find a new one.
 	windowEnd any
+	// fits is how many rows like the last ones fit in MaxChunkBytes, or zero
+	// before the first read. All parts share it.
+	fits *atomic.Int64
 
 	// A part is a copy of the Source that reads only the rows after one cursor,
 	// up to and including another. Both are nil for the whole table, and after
@@ -67,7 +77,7 @@ func Open(ctx context.Context, cfg Config) (*Source, error) {
 	if err != nil {
 		return nil, fmt.Errorf("mysql source: %w", err)
 	}
-	s := &Source{cfg: cfg, db: db}
+	s := &Source{cfg: cfg, db: db, fits: new(atomic.Int64)}
 	if err := s.prepare(ctx); err != nil {
 		return nil, errors.Join(fmt.Errorf("mysql source: %w", err), s.Close())
 	}
@@ -125,6 +135,9 @@ func connect(ctx context.Context, dsn string) (*sql.DB, error) {
 		return nil, errDSN // err can repeat parts of the DSN
 	}
 	db := sql.OpenDB(conn)
+	// Every reader and worker should keep its connection between queries. The
+	// default is to keep two.
+	db.SetMaxIdleConns(64)
 	if err := db.PingContext(ctx); err != nil {
 		db.Close()
 		return nil, err
@@ -189,7 +202,11 @@ func (s *Source) selectQuery(cursor, through any, limit int) (string, []any, err
 		return "", nil, err
 	}
 	conds, args = append(conds, walk...), append(args, walkArgs...)
-	q := "SELECT * FROM " + quote(s.cfg.Table)
+	cols := "*"
+	if s.cfg.KeysOnly {
+		cols = s.order("")
+	}
+	q := "SELECT " + cols + " FROM " + quote(s.cfg.Table)
 	if len(conds) > 0 {
 		q += " WHERE " + strings.Join(conds, " AND ")
 	}
@@ -260,13 +277,23 @@ func (s *Source) ReadChunk(ctx context.Context, cursor any, limit int) (*core.Ch
 	if through == nil {
 		through = s.through
 	}
+	maxBytes := s.cfg.MaxChunkBytes
+	if fits := s.fits.Load(); maxBytes > 0 && fits > 0 {
+		limit = int(min(int64(limit), fits))
+	}
 	q, args, err := s.selectQuery(cursor, through, limit)
 	if err != nil {
 		return nil, err
 	}
-	chunk, err := s.query(ctx, q, args)
+	chunk, size, err := s.queryUpTo(ctx, q, args, maxBytes)
 	if err != nil {
 		return nil, err
+	}
+	tooBig := maxBytes > 0 && size >= maxBytes
+	if maxBytes > 0 && size > 0 {
+		// Ask for fewer rows next time if they are this wide, with some margin,
+		// because a read that is cut short costs a connection.
+		s.fits.Store(max(1, int64(chunk.Len())*int64(maxBytes)/int64(size)*9/10))
 	}
 
 	keyIdx, err := position(chunk, s.cfg.Key)
@@ -277,7 +304,7 @@ func (s *Source) ReadChunk(ctx context.Context, cursor any, limit int) (*core.Ch
 		chunk.Keys = append(chunk.Keys, row[keyIdx])
 	}
 
-	full := chunk.Len() == limit
+	full := chunk.Len() == limit || tooBig
 	if s.windowEnd != nil && !full {
 		// Everything up to the end of the window has been read.
 		chunk.Cursor = s.windowEnd
@@ -312,38 +339,54 @@ func position(c *core.Chunk, name string) (int, error) {
 	return 0, fmt.Errorf("column %q not found", name)
 }
 
+// query reads a whole result.
 func (s *Source) query(ctx context.Context, q string, args []any) (*core.Chunk, error) {
+	chunk, _, err := s.queryUpTo(ctx, q, args, 0)
+	return chunk, err
+}
+
+// queryUpTo stops reading after the row that brings the values to maxBytes, if
+// that is not zero. It returns their estimated size.
+func (s *Source) queryUpTo(ctx context.Context, q string, args []any, maxBytes int) (*core.Chunk, int, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 
 	types, err := rows.ColumnTypes()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	chunk := &core.Chunk{Columns: make([]core.Column, len(types))}
+	cells, ptrs := make([]cell, len(types)), make([]any, len(types))
 	for i, t := range types {
-		chunk.Columns[i] = core.Column{Name: t.Name(), Kind: kindOf(t.DatabaseTypeName())}
+		kind := kindOf(t.DatabaseTypeName())
+		chunk.Columns[i] = core.Column{Name: t.Name(), Kind: kind}
+		cells[i].kind = kind
+		ptrs[i] = &cells[i]
 	}
+	size := 0
 	for rows.Next() {
-		vals := make([]any, len(types))
-		ptrs := make([]any, len(types))
-		for i := range vals {
-			ptrs[i] = &vals[i]
-		}
 		if err := rows.Scan(ptrs...); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
-		for i, col := range chunk.Columns {
-			if vals[i], err = convert(vals[i], col.Kind); err != nil {
-				return nil, fmt.Errorf("column %q: %w", col.Name, err)
-			}
+		vals := make([]any, len(types))
+		for i := range cells {
+			vals[i] = cells[i].v
+			size += sizeOf(vals[i])
 		}
 		chunk.Rows = append(chunk.Rows, vals)
+		if maxBytes > 0 && size >= maxBytes {
+			// Closing the rows would first receive all that are left, which can
+			// be a lot. Cancelling drops the connection instead.
+			cancel()
+			return chunk, size, nil
+		}
 	}
-	return chunk, rows.Err()
+	return chunk, size, rows.Err()
 }
 
 // kindOf maps the driver's type name to a portable kind. Decimals stay
@@ -364,7 +407,33 @@ func kindOf(dbType string) core.Kind {
 	}
 }
 
-// convert turns a driver value into the Go type that kind promises.
+// cell receives one value from the driver. Converting it there, and not after
+// a scan into an any, saves a copy of every text and binary value.
+type cell struct {
+	kind core.Kind
+	v    any
+}
+
+// Scan implements sql.Scanner.
+func (c *cell) Scan(src any) (err error) {
+	c.v, err = convert(src, c.kind)
+	return err
+}
+
+// sizeOf estimates how much memory a converted value takes.
+func sizeOf(v any) int {
+	const overhead = 32 // the interface and what it points to
+	switch x := v.(type) {
+	case string:
+		return overhead + len(x)
+	case []byte:
+		return overhead + len(x)
+	}
+	return overhead
+}
+
+// convert turns a driver value into the Go type that kind promises. The driver
+// reuses the memory of a []byte, so the result never refers to it.
 func convert(v any, kind core.Kind) (any, error) {
 	var text string
 	switch x := v.(type) {
@@ -372,18 +441,27 @@ func convert(v any, kind core.Kind) (any, error) {
 		return nil, nil
 	case []byte:
 		if kind == core.KindBytes {
-			return x, nil
+			return append([]byte{}, x...), nil
 		}
 		text = string(x)
 	case string:
 		text = x
 	case int64:
+		if kind == core.KindInt {
+			return v, nil
+		}
 		text = strconv.FormatInt(x, 10)
 	case uint64:
+		if kind == core.KindUint {
+			return v, nil
+		}
 		text = strconv.FormatUint(x, 10)
 	case float32:
 		text = strconv.FormatFloat(float64(x), 'g', -1, 32)
 	case float64:
+		if kind == core.KindFloat {
+			return v, nil
+		}
 		text = strconv.FormatFloat(x, 'g', -1, 64)
 	case time.Time:
 		text = x.Format("2006-01-02 15:04:05.999999")
@@ -410,10 +488,10 @@ func convert(v any, kind core.Kind) (any, error) {
 // row that stopped matching since it was read is left alone. Deadlocks and
 // lock timeouts are retried: the server has rolled the statement back.
 func (s *Source) DeleteChunk(ctx context.Context, c *core.Chunk) (int64, error) {
-	if c.Len() == 0 {
+	if len(c.Keys) == 0 {
 		return 0, nil
 	}
-	q := s.deleteQuery(c.Len())
+	q := s.deleteQuery(len(c.Keys))
 	for attempt := 1; ; attempt++ {
 		res, err := s.db.ExecContext(ctx, q, c.Keys...)
 		if err == nil {
