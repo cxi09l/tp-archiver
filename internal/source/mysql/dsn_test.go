@@ -8,6 +8,12 @@ import (
 	"testing"
 )
 
+func withOptions(dsn, options string) string {
+	if strings.Contains(dsn, "?") {
+		return dsn + "&" + options
+	}
+	return dsn + "?" + options
+}
 // TestDSNOptions checks on MySQL that no option in the DSN changes the values
 // that are read: a job either gets the stored values or does not start. See
 // TestArchiveIntegration.
@@ -74,11 +80,7 @@ func TestDSNOptions(t *testing.T) {
 		{"transaction_isolation=%27READ-UNCOMMITTED%27", "READ-UNCOMMITTED"},
 	} {
 		t.Run(tc.options, func(t *testing.T) {
-			sep := "?"
-			if strings.Contains(dsn, "?") {
-				sep = "&"
-			}
-			s, err := Open(ctx, Config{DSN: dsn + sep + tc.options, Table: "tp_test_dsn", Key: "id", ScanWindow: 10})
+			s, err := Open(ctx, Config{DSN: withOptions(dsn, tc.options), Table: "tp_test_dsn", Key: "id", ScanWindow: 10})
 			if err != nil {
 				if tc.refused == "" || !strings.Contains(err.Error(), tc.refused) {
 					t.Fatalf("got error %v, want one about %q", err, tc.refused)
