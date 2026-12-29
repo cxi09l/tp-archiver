@@ -300,23 +300,30 @@ func (r *Runner) update(ctx context.Context, change func(*State)) error {
 }
 
 // write stores a chunk and its manifest, verifying the stored bytes.
+//
+// It lets go of the chunk's rows once they are encoded, and compares checksums
+// without loading the stored file, so that a worker holds one copy of the data
+// for most of the time.
 func (r *Runner) write(ctx context.Context, seq int, chunk *Chunk) error {
 	data, err := r.Encoder.Encode(chunk)
 	if err != nil {
 		return fmt.Errorf("encode chunk: %w", err)
 	}
-	sum := checksum(data)
+	chunk.Rows = nil
+	size, h := len(data), sha256.New()
+	h.Write(data)
+	sum := hex.EncodeToString(h.Sum(nil))
 	base := fmt.Sprintf("%s/chunk-%08d", r.Options.Job, seq)
 	object := base + r.Encoder.Ext()
 
 	if err := r.Sink.Put(ctx, object, data); err != nil {
 		return fmt.Errorf("write %s: %w", object, err)
 	}
-	stored, err := r.Sink.Get(ctx, object)
-	if err != nil {
+	h.Reset()
+	if err := r.Sink.Get(ctx, object, h); err != nil {
 		return fmt.Errorf("verify %s: %w", object, err)
 	}
-	if got := checksum(stored); got != sum {
+	if got := hex.EncodeToString(h.Sum(nil)); got != sum {
 		return fmt.Errorf("verify %s: checksum mismatch (wrote %s, read %s)", object, sum, got)
 	}
 
@@ -324,11 +331,11 @@ func (r *Runner) write(ctx context.Context, seq int, chunk *Chunk) error {
 		Job:       r.Options.Job,
 		Seq:       seq,
 		Object:    object,
-		Rows:      chunk.Len(),
-		Bytes:     len(data),
+		Rows:      len(chunk.Keys),
+		Bytes:     size,
 		SHA256:    sum,
 		FirstKey:  chunk.Keys[0],
-		LastKey:   chunk.Keys[chunk.Len()-1],
+		LastKey:   chunk.Keys[len(chunk.Keys)-1],
 		CreatedAt: time.Now().UTC(),
 	}, "", "  ")
 	if err != nil {

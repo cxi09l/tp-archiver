@@ -31,8 +31,6 @@ type splitter struct {
 // The walk ends at the row that is last when the run starts. Rows that are
 // added after it are left for the next run.
 func (s *Source) Split(limit int) func(context.Context) (core.Reader, error) {
-	// Every reader and worker should keep its connection between queries.
-	s.db.SetMaxIdleConns(64)
 	sp := &splitter{Source: s, limit: limit}
 	return sp.next
 }

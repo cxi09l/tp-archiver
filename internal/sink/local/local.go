@@ -4,6 +4,7 @@ package local
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -45,10 +46,15 @@ func (s *Sink) Put(_ context.Context, name string, data []byte) error {
 }
 
 // Get implements core.Sink.
-func (s *Sink) Get(_ context.Context, name string) ([]byte, error) {
-	data, err := os.ReadFile(filepath.Join(s.root, filepath.FromSlash(name)))
+func (s *Sink) Get(_ context.Context, name string, w io.Writer) error {
+	f, err := os.Open(filepath.Join(s.root, filepath.FromSlash(name)))
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, core.ErrNotFound
+		return core.ErrNotFound
 	}
-	return data, err
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = io.Copy(w, f)
+	return err
 }
