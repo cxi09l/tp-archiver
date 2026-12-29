@@ -347,11 +347,6 @@ func (r *Runner) write(ctx context.Context, seq int, chunk *Chunk) error {
 	return nil
 }
 
-func checksum(b []byte) string {
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
-}
-
 func sleep(ctx context.Context, d time.Duration) error {
 	if d <= 0 {
 		return nil

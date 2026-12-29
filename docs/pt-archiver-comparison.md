@@ -6,8 +6,9 @@ on the same MySQL table?
 ## Conclusions
 
 **tp-archiver has changed since most of these runs.** It can now use several `readers`, its
-purges with `order_by` read only the index, and Parquet takes less memory. With 1 GB of
-memory for MySQL and four at once ([results](#reading-less-and-using-less-memory)):
+purges with `order_by` read only the key and `order_by` columns, and Parquet takes less
+memory. With 1 GB of memory for MySQL and four at once
+([results](#reading-less-and-using-less-memory), percentages from unrounded medians):
 
 - **Purges were faster than four pt-archiver processes** in both runs that compared them,
   by 7 to 34% comparing the medians of the fastest setup. For the spread-out rows, that is
@@ -109,8 +110,8 @@ The times here are from the runs with 128 MB.
 - "Statements" includes preparing and closing prepared statements, so most tp-archiver
   queries count three times and pt-archiver's count once.
 - Archives go to a local disk.
-- Times are for the whole command. They are medians of three runs, with the fastest and
-  slowest in brackets. A run is stopped after 300 s.
+- Times are for the whole command. They are medians of three runs unless stated
+  otherwise, with the fastest and slowest in brackets. A run is stopped after 300 s.
 - After every run, the rows missing from the table are compared with the rows that should
   have been deleted, and with the rows in the archive, including the payload.
 
@@ -303,6 +304,22 @@ All 192 runs finished, and none lost, duplicated or wrongly deleted a row.
 - **The 2 GB machine was much noisier.** The same setup took 4.2 s in one run and 10.5 s in
   another. Differences between the two columns say nothing about memory.
 
+## Several readers
+
+Archiving 1% spread-out rows as JSON lines with 1 GB, when `readers` was added and before the
+changes in the next section. These setups ran on one machine, not that of any other table
+here, so do not compare the times with those.
+
+| Setup | Total |
+|---|---|
+| pt-archiver, bulk delete, date index, 4 processes | 3.8 s (3.7 to 4.0) |
+| tp-archiver, date index | 7.8 s (7.5 to 8.1) |
+| tp-archiver, date index, 4 workers | 7.5 s (7.4 to 7.6) |
+| tp-archiver, date index, 4 workers, 4 readers | 4.7 s (4.3 to 4.9) |
+
+The other jobs and 128 MB are in the
+[pull request that added `readers`](https://github.com/tupora/tp-archiver/pull/2).
+
 ## Reading less and using less memory
 
 Three changes were compared with the version before them, which already had `readers`. Both
@@ -329,8 +346,9 @@ reader. Compare only within a column pair, because each memory size had its own 
 | date index, 4 workers | 7.5 s (7.2 to 8.1) | 3.1 s (3.0 to 3.2) | 17.4 s (16.5 to 18.2) | 13.6 s (13.4 to 14.0) |
 | default options | 6.1 s (5.9 to 6.5) | 5.9 s (5.7 to 6.1) | 8.3 s (7.9 to 9.0) | 8.0 s (7.5 to 8.4) |
 
-- **Workers now help with spread-out rows,** because the deletes load the rows, and they run
-  in parallel. Before, the reader loaded them one after the other.
+- **With 1 GB, workers now help with spread-out rows,** because the deletes load the rows, and
+  they run in parallel. Before, the reader loaded them one after the other. With 128 MB, four
+  workers were no faster than one there.
 - **One setup got slower.** With 1 GB, one worker on the date index took 13% longer for
   spread-out rows. The reader used to load the rows ahead of the delete, and no longer does.
   Use several workers there, or leave `order_by` out.
@@ -432,8 +450,9 @@ shuffled order.
 
 ## Limits
 
-- One table shape and an idle server. Each memory size had one run of the benchmark, on its
-  own machine, and 1 and 2 GB had a second one for the split jobs.
+- One table shape and an idle server. Every run of the benchmark had its own machine. Except
+  for the comparison with four pt-archiver processes, which was run twice, each table comes
+  from one run for each memory size.
 - The server was on the same machine. With a slower network, every statement costs more,
   which should hurt setups that send one per row.
 - For spread-out rows, four pt-archiver processes were tried only on the date index, not on
