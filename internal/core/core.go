@@ -6,6 +6,7 @@ package core
 import (
 	"context"
 	"errors"
+	"io"
 	"time"
 )
 
@@ -45,7 +46,8 @@ type Column struct {
 // Chunk is one batch of rows read from a source.
 type Chunk struct {
 	Columns []Column
-	Rows    [][]any
+	// Rows is dropped as soon as the chunk has been encoded, to free memory.
+	Rows [][]any
 	// Keys holds the unique key of each row, in the same order as Rows. Rows
 	// are always deleted by these keys, whatever order they were read in.
 	Keys []any
@@ -88,9 +90,10 @@ type Splitter interface {
 // Source is a database table that rows are archived from.
 type Source interface {
 	Reader
-	// DeleteChunk deletes the rows in the chunk and returns how many were
-	// removed. It must be safe to call concurrently for different chunks, and
-	// while ReadChunk is running.
+	// DeleteChunk deletes the rows with the chunk's Keys and returns how many
+	// were removed. It must not use Rows, which may be gone by then. It must be
+	// safe to call concurrently for different chunks, and while ReadChunk is
+	// running.
 	DeleteChunk(ctx context.Context, c *Chunk) (int64, error)
 	// Lag reports replication lag. Sources without a replica return zero.
 	Lag(ctx context.Context) (time.Duration, error)
@@ -101,8 +104,9 @@ type Source interface {
 // Object names use forward slashes.
 type Sink interface {
 	Put(ctx context.Context, name string, data []byte) error
-	// Get returns ErrNotFound when the object does not exist.
-	Get(ctx context.Context, name string) ([]byte, error)
+	// Get copies the object to w. It returns ErrNotFound when the object does
+	// not exist. After any other error, w may hold part of it.
+	Get(ctx context.Context, name string, w io.Writer) error
 }
 
 // Encoder serialises a chunk into a file format.

@@ -16,7 +16,7 @@ import (
 // how values arrive here, because the changed values would be archived and the
 // original rows deleted.
 func open(dsn string) (*sql.DB, error) {
-	cfg, err := mysql.ParseDSN(dsn)
+	cfg, err := parseDSN(dsn)
 	if err != nil {
 		return nil, err
 	}
@@ -43,7 +43,7 @@ func open(dsn string) (*sql.DB, error) {
 	}
 	conn, err := mysql.NewConnector(cfg)
 	if err != nil {
-		return nil, err
+		return nil, errDSN // err can repeat parts of the DSN
 	}
 	return sql.OpenDB(checkedConnector{conn}), nil
 }
