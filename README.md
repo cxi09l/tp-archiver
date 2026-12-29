@@ -60,8 +60,10 @@ because it reads no others. The check made reading two to four times slower in a
 by a few microseconds per row. The UTF-8 and UTF-16 character sets and `latin1` are not
 affected and are read without it.
 
-- Some stored codes have no Unicode character, and the server would return `?` for them.
-  Correct those rows, or leave them out with `where`.
+- Some stored codes have no Unicode character, and the server would return `?` or `�` for
+  them. Correct those rows, or leave them out with `where`. In the `key` or `order_by`
+  column they have to be corrected, because the job also reads positions in the table from
+  rows that `where` leaves out.
 - Some characters have two codes, for example `≒` in `cp932`. In the `key` or `order_by`
   column only the code that the server converts back to is accepted, because the other one
   could select a different row. In other columns both are archived as the same character,

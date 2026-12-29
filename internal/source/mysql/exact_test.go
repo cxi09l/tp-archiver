@@ -290,18 +290,24 @@ func TestExactUnmappedText(t *testing.T) {
 				if _, err := db.Exec("UPDATE tp_test_exact SET " + col + " = _" + tc.charset + " " + tc.code + " WHERE id = 2"); err != nil {
 					t.Skipf("the server does not store it: %v", err)
 				}
-				s := openExact(t, Config{DSN: dsn, Key: "id"})
-				c, err := s.ReadChunk(context.Background(), nil, 10)
+				cfg := Config{DSN: dsn, Key: "id"}
+				if col == "k" {
+					cfg.Key = "k"
+				}
+				c, err := openExact(t, cfg).ReadChunk(context.Background(), nil, 10)
 				if err != nil {
 					t.Logf("refused: %v", err)
 					return
 				}
-				for _, v := range c.Rows[1] {
-					if text, ok := v.(string); ok && strings.ContainsAny(text, "?\uFFFD") {
-						t.Fatalf("archived as %q", c.Rows[1])
+				for _, row := range c.Rows {
+					if row[0] != int64(2) {
+						continue
+					}
+					t.Logf("archived as %q", row[1:])
+					if strings.ContainsAny(fmt.Sprint(row[1:]), "?\uFFFD") {
+						t.Fatal("the text was changed")
 					}
 				}
-				t.Logf("archived as %q", c.Rows[1])
 			})
 		}
 	}

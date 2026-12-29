@@ -54,23 +54,27 @@ func newColumn(name, sqlType, collation string) (column, error) {
 //
 // A column that rows are walked by must convert back to the same bytes, because
 // its values are sent back to find the rows. For other columns it is enough
-// that no character is lost. The server replaces those by question marks, so
-// there are more of them after the conversion. In all character sets that are
-// checked, the byte 0x3F is always a question mark.
+// that no character is lost. The server replaces most of those by question
+// marks, so there are more of them after the conversion. In all character sets
+// that are checked, the byte 0x3F is always a question mark. A few codes become
+// U+FFFD instead, which is EF BF BD in UTF-8.
 //
 // If the server cannot tell, which it reports as NULL, the text counts as
 // changed.
 func (c column) changed(walked bool) string {
 	stored := "CAST(" + quote(c.name) + " AS BINARY)"
 	unicode := "CONVERT(" + quote(c.name) + " USING utf8mb4)"
+	utf8 := "CAST(" + unicode + " AS BINARY)"
 	differs := "CAST(CONVERT(" + unicode + " USING " + c.charset + ") AS BINARY) <> " + stored
 	if !walked {
+		// Doubling the marks counts them. Removing them would need '', which
+		// means NULL in some SQL modes of MariaDB.
 		marks := func(text string) string {
-			return "LENGTH(" + text + ") - LENGTH(REPLACE(" + text + ", 0x3F, ''))"
+			return "LENGTH(REPLACE(" + text + ", 0x3F, 0x3F3F)) - LENGTH(" + text + ")"
 		}
-		differs = marks(stored) + " <> " + marks("CAST("+unicode+" AS BINARY)")
+		differs = marks(stored) + " <> " + marks(utf8)
 	}
-	return "COALESCE(" + differs + ", " + quote(c.name) + " IS NOT NULL)"
+	return "COALESCE(" + differs + " OR LOCATE(0xEFBFBD, " + utf8 + ") > 0, " + quote(c.name) + " IS NOT NULL)"
 }
 
 // describe reads the columns of the table.

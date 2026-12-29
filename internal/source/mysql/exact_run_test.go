@@ -80,7 +80,7 @@ func TestExactPurgeAmbiguousKeys(t *testing.T) {
 }
 
 // TestExactEmptyStringIsNull checks that the text check does not depend on an
-// SQL mode of MariaDB in which '' means NULL.
+// SQL mode of MariaDB in which ” means NULL.
 func TestExactEmptyStringIsNull(t *testing.T) {
 	db, dsn, exec := exactTable(t, "id INT PRIMARY KEY, note TEXT CHARACTER SET gbk")
 	exec("INSERT INTO tp_test_exact VALUES (1, '订单'), (2, '订单?')")
