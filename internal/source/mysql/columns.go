@@ -77,6 +77,15 @@ func (c column) changed(walked bool) string {
 	return "COALESCE(" + differs + " OR LOCATE(0xEFBFBD, " + utf8 + ") > 0, " + quote(c.name) + " IS NOT NULL)"
 }
 
+// sortsByNumber reports whether the server sorts a column of this type by member
+// number, but compares it with text by alphabet. A walk by such a column would
+// skip rows. Comparing by number instead would be correct, but MySQL and MariaDB
+// then read the whole index for every chunk.
+func sortsByNumber(sqlType string) bool {
+	t := strings.ToLower(sqlType)
+	return strings.HasPrefix(t, "enum(") || strings.HasPrefix(t, "set(")
+}
+
 // describe reads the columns of the table.
 func (s *Source) describe(ctx context.Context) error {
 	rows, err := s.db.QueryContext(ctx, "SHOW FULL COLUMNS FROM "+quote(s.cfg.Table))
@@ -106,6 +115,10 @@ func (s *Source) describe(ctx context.Context) error {
 	for rows.Next() {
 		if err := rows.Scan(dest...); err != nil {
 			return err
+		}
+		walked := strings.EqualFold(name, s.cfg.Key) || strings.EqualFold(name, s.cfg.OrderBy)
+		if walked && sortsByNumber(sqlType) {
+			return fmt.Errorf("column %q is an ENUM or SET and cannot be used as key or order_by, because rows would be left out", name)
 		}
 		c, err := newColumn(name, sqlType, collation.String)
 		if err != nil {
