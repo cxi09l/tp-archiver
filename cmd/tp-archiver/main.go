@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"flag"
@@ -10,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -32,6 +34,7 @@ Usage:
   tp-archiver run      [-config FILE] [-dry-run] [JOB...]   run jobs once and exit
   tp-archiver validate [-config FILE]                       check the config file
   tp-archiver status   [-config FILE] [JOB...]              print the state of jobs
+  tp-archiver reset    [-config FILE] [-yes] [JOB...]       start a copy job again from the top
   tp-archiver tui      [-config FILE] [-every 2s] [JOB...]  open the dashboard
   tp-archiver version
 
@@ -57,6 +60,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprint(stderr, usage) }
 	path := fs.String("config", "tp-archiver.yaml", "")
+	var yes *bool
 
 	var dryRun *bool
 	var every *time.Duration
@@ -71,6 +75,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		dryRun = fs.Bool("dry-run", false, "")
 	case "tui":
 		every = fs.Duration("every", 2*time.Second, "")
+	case "reset":
+		yes = fs.Bool("yes", false, "")
 	case "validate", "status":
 	default:
 		fmt.Fprintf(stderr, "unknown command %q\n\n%s", cmd, usage)
@@ -125,6 +131,15 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%d\t%s\n", r.Job, r.Mode, r.Status(), r.State.RunRows, r.State.Rows, msg)
 		}
 		w.Flush()
+		return code
+	case "reset":
+		code := 0
+		for _, j := range jobs {
+			if err := resetJob(ctx, j, *yes, stdout, stderr); err != nil {
+				fmt.Fprintf(stderr, "%s: %v\n", j.Name, err)
+				code = 1
+			}
+		}
 		return code
 	case "tui":
 		load := func(ctx context.Context) []tui.Row { return loadRows(ctx, jobs) }
@@ -225,6 +240,59 @@ func openSink(c config.Sink) (core.Sink, error) {
 	default:
 		return nil, fmt.Errorf("unknown sink driver %q", c.Driver)
 	}
+}
+
+// stdin is where reset reads its confirmation from; tests replace it.
+var stdin io.Reader = os.Stdin
+
+// resetJob puts a copy job back to the start of its table: the cursor is cleared and everything
+// else is kept, so the next run reads the table again and writes chunks after the ones already
+// archived. Deleting the state instead would start the chunk numbers at 0 and overwrite them.
+func resetJob(ctx context.Context, j config.Job, yes bool, stdout, stderr io.Writer) error {
+	if j.Mode != "copy" {
+		return fmt.Errorf("only a copy job resumes from a cursor: this one is in %s mode", j.Mode)
+	}
+	if j.Sink == nil {
+		return errors.New("this job has no sink, so its state is not recorded")
+	}
+	sink, err := openSink(*j.Sink)
+	if err != nil {
+		return err
+	}
+	st, err := core.LoadState(ctx, sink, j.Name)
+	if err != nil {
+		return err
+	}
+	if st.Cursor == nil {
+		fmt.Fprintf(stdout, "%s: the cursor is already empty, so the next run starts at the beginning of the table\n", j.Name)
+		return nil
+	}
+	if !yes {
+		fmt.Fprintf(stdout, "%s: the next run will read the table from the start and write chunk %d onwards, keeping the %d row(s) archived so far. Reset it? [y/N] ", j.Name, st.NextSeq, st.Rows)
+		if !confirmed(stdin) {
+			fmt.Fprintf(stdout, "%s: left as it is\n", j.Name)
+			return nil
+		}
+	}
+	st.Cursor = nil
+	if err := core.SaveState(ctx, sink, st); err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "%s: cursor cleared; the next run reads the table from the start and writes chunk %d onwards\n", j.Name, st.NextSeq)
+	return nil
+}
+
+// confirmed reads one answer and takes only y or yes as a yes.
+func confirmed(r io.Reader) bool {
+	scanner := bufio.NewScanner(r)
+	if !scanner.Scan() {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(scanner.Text())) {
+	case "y", "yes":
+		return true
+	}
+	return false
 }
 
 func loadRows(ctx context.Context, jobs []config.Job) []tui.Row {
