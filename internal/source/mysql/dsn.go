@@ -28,11 +28,28 @@ func open(dsn string) (*sql.DB, error) {
 	if err := cfg.Apply(mysql.TinyInt1IsBool(false)); err != nil {
 		return nil, err
 	}
+	// TIMESTAMP values arrive as local time. In zones that set their clocks
+	// back, two different times would look the same.
+	if !setsTimeZone(cfg) {
+		if err := cfg.Apply(mysql.AddParam("time_zone", "'+00:00'")); err != nil {
+			return nil, err
+		}
+	}
 	conn, err := mysql.NewConnector(cfg)
 	if err != nil {
 		return nil, err
 	}
 	return sql.OpenDB(conn), nil
+}
+
+// setsTimeZone also finds spellings such as @@session.time_zone.
+func setsTimeZone(cfg *mysql.Config) bool {
+	for name := range cfg.Params {
+		if strings.HasSuffix(strings.ToLower(strings.Trim(name, " `")), "time_zone") {
+			return true
+		}
+	}
+	return false
 }
 
 // checkSession refuses settings that make the server change values. It asks the

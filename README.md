@@ -69,10 +69,22 @@ differs from the deleted row. This applies to the replica's DSN too:
 The last three are checked on the server when a job starts, so its own configuration can
 cause these errors as well.
 
-Other options are passed on, including `time_zone`. TIMESTAMP values are archived as local
-time in the session's time zone, and the archive does not record which one that was. Add
-`time_zone=%27%2B00:00%27` to the DSN to archive them in UTC. That also changes how dates
-in `where` are compared with them.
+Other options are passed on.
+
+### Time zones
+
+Jobs run in UTC, whatever the server's time zone is:
+
+- TIMESTAMP values are archived in UTC. DATETIME values are archived as they are stored.
+- **`NOW()` and `CURDATE()` in `where` are in UTC too.** If a DATETIME column holds local
+  time, comparing it with them is off by the difference. In zones behind UTC, such as those
+  in the Americas, **the job then takes rows that are hours too new**.
+
+If your DATETIME columns hold local time, set that time zone in the DSN, for example
+`time_zone=%27-05:00%27` or, if the server has the time zone tables,
+`time_zone=%27America%2FNew_York%27`. TIMESTAMP values are then archived in that zone, and
+the archive does not record which one it was. In a zone that sets its clocks back, one hour
+a year is ambiguous.
 
 ## Avoiding slow primary-key scans
 
