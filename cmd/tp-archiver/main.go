@@ -193,6 +193,11 @@ func openSource(ctx context.Context, j config.Job) (core.Source, error) {
 
 func mysqlConfig(j config.Job, dsn, replica string) mysql.Config {
 	c := j.Source
+	// Only a purge may read just the keys: an archive would lose the other
+	// columns. Without order_by it makes purging slower: MySQL may then pick
+	// another index over reading the table in order, and each delete has to fetch
+	// its pages one by one.
+	keysOnly := j.Mode == "purge" && c.OrderBy != ""
 	return mysql.Config{
 		DSN:        dsn,
 		ReplicaDSN: replica,
@@ -202,11 +207,10 @@ func mysqlConfig(j config.Job, dsn, replica string) mysql.Config {
 		OrderBy:    c.OrderBy,
 		ScanWindow: c.ScanWindow,
 		Deletes:    j.Mode != "copy",
-		// Only a purge may do this: an archive would lose the other columns.
-		// Without order_by, reading only keys makes purging slower: MySQL may then
-		// pick another index over reading the table in order, and each delete has to
-		// fetch its pages one by one.
-		KeysOnly:      j.Mode == "purge" && c.OrderBy != "",
+		KeysOnly:   keysOnly,
+		// Several workers already load rows at the same time. Doing more would
+		// put more load on the server than the setting asks for.
+		LoadRows:      keysOnly && j.Workers == 1,
 		MaxChunkBytes: j.MaxChunkMB << 20,
 	}
 }
