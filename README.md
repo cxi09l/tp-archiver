@@ -174,7 +174,9 @@ load rows too, and `readers` may help; this was not measured.
 
 With one worker, a second connection helps to load rows that are spread out, if the key is an
 integer primary key and MySQL's buffer pool has at least 256 MB. It only reads, but it does add
-some load during the deletes. Purging that table took:
+some load during the deletes. If MySQL limits how many connections the user may have, leave room
+for this one. Otherwise the job can fail for lack of a connection, though it never deletes wrong
+rows. Purging that table took:
 
 | Matching rows | MySQL memory | Default key walk, 1 worker | `order_by`, 1 worker | `order_by`, 4 workers |
 |---|---|---|---|---|

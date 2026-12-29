@@ -15,7 +15,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -600,9 +599,8 @@ func (s *Source) DeleteChunk(ctx context.Context, c *core.Chunk) (int64, error) 
 		return 0, nil
 	}
 	if s.loadAhead && spreadOut(c.Keys) {
-		var load sync.WaitGroup
-		load.Go(func() { s.loadRows(ctx, c.Keys) })
-		defer load.Wait()
+		stop := s.startLoading(ctx, c.Keys)
+		defer stop()
 	}
 	q := s.deleteQuery(len(c.Keys))
 	for attempt := 1; ; attempt++ {
