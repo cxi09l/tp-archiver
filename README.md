@@ -52,6 +52,19 @@ Deletes repeat the `where` condition, so a row that no longer matches is kept. A
 that is edited between read and delete but still matches is deleted, and the archive
 holds the version that was read. Choose a `where` that selects rows nobody edits.
 
+**A job stops with an error at text that does not convert to Unicode exactly.** The error
+names the column, and the chunk with that row is not archived or deleted. This can happen
+in every mode, but only with older character sets such as `gbk`, `big5`, `cp932`, `euckr`,
+`cp1251` and `ascii`. The UTF-8 and UTF-16 character sets and `latin1` are not affected
+and are read without this check.
+
+- Some stored codes have no Unicode character, and the server would return `?` for them.
+  Correct those rows, or leave them out with `where`.
+- Some characters have two codes, for example `≒` in `cp932`. In the `key` or `order_by`
+  column only the code that the server converts back to is accepted, because the other one
+  could select a different row. In other columns both are archived as the same character,
+  and the archive does not show which code was stored.
+
 Do not run the same job twice at the same time. The Helm chart prevents this.
 
 ## Avoiding slow primary-key scans

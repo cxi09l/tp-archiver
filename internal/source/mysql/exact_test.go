@@ -285,7 +285,7 @@ func TestExactOrdinaryText(t *testing.T) {
 		column := " VARCHAR(20) CHARACTER SET " + charset + " COLLATE " + tc.collation
 		for _, orderBy := range []string{"", "note"} {
 			t.Run(tc.collation+" "+orderBy, func(t *testing.T) {
-				db, dsn, exec := exactTable(t, "k"+column+" PRIMARY KEY, note"+column+" NOT NULL, empty"+column+", KEY (note)")
+				db, dsn, exec := exactTable(t, "k"+column+" PRIMARY KEY, note"+column+" NOT NULL, nothing"+column+", KEY (note)")
 				want := map[string]bool{}
 				for i := range 9 {
 					text := fmt.Sprintf("%d? %s ?", i, tc.text)
