@@ -3,58 +3,78 @@ package main
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tupora/tp-archiver/internal/core"
 	"github.com/tupora/tp-archiver/internal/sink/local"
 )
 
-// resetConfig writes a config with one job in the given mode whose sink is dir, and returns its path.
-func resetConfig(t *testing.T, dir, mode string) string {
+// resetConfig writes a config with one job per name, all in the given mode and sharing a sink, and
+// returns its path.
+func resetConfig(t *testing.T, dir, mode string, names ...string) string {
 	t.Helper()
+	if len(names) == 0 {
+		names = []string{"copied"}
+	}
+	var jobs strings.Builder
+	for _, name := range names {
+		jobs.WriteString("  - name: " + name + "\n    mode: " + mode + "\n" +
+			"    source: {driver: mysql, dsn_env: TP_TEST_UNSET, table: t, key: id}\n" +
+			"    sink: {driver: local, path: \"" + filepath.ToSlash(filepath.Join(dir, "sink")) + "\"}\n")
+	}
 	path := filepath.Join(dir, "config.yaml")
-	cfg := strings.ReplaceAll(`
-jobs:
-  - name: copied
-    mode: MODE
-    source: {driver: mysql, dsn_env: TP_TEST_UNSET, table: t, key: id}
-    sink: {driver: local, path: "DIR"}
-`, "DIR", filepath.ToSlash(filepath.Join(dir, "sink")))
-	cfg = strings.ReplaceAll(cfg, "MODE", mode)
-	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte("jobs:\n"+jobs.String()), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return path
 }
 
-// savedState puts a partly copied job in the sink: it read up to a position and wrote chunk 7.
-func savedState(t *testing.T, dir string) core.State {
+func sinkFor(t *testing.T, dir string) core.Sink {
 	t.Helper()
 	sink, err := local.New(filepath.Join(dir, "sink"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	st := core.State{Job: "copied", Status: core.StatusPartial, Cursor: 42, NextSeq: 7, Rows: 900}
-	if err := core.SaveState(context.Background(), sink, st); err != nil {
+	return sink
+}
+
+// savedState puts a partly copied job in the sink: it read up to a position and wrote chunk 7.
+func savedState(t *testing.T, dir string) core.State {
+	t.Helper()
+	return saveState(t, dir, core.State{Job: "copied", Status: core.StatusPartial, Cursor: 42, NextSeq: 7, Rows: 900})
+}
+
+func saveState(t *testing.T, dir string, st core.State) core.State {
+	t.Helper()
+	if st.UpdatedAt.IsZero() {
+		st.UpdatedAt = time.Now()
+	}
+	if err := core.SaveState(context.Background(), sinkFor(t, dir), st); err != nil {
 		t.Fatal(err)
 	}
 	return st
 }
 
-func loadSaved(t *testing.T, dir string) core.State {
+func loadSaved(t *testing.T, dir, job string) core.State {
 	t.Helper()
-	sink, err := local.New(filepath.Join(dir, "sink"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	st, err := core.LoadState(context.Background(), sink, "copied")
+	st, err := core.LoadState(context.Background(), sinkFor(t, dir), job)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return st
+}
+
+// withStdin replaces the reader the confirmation comes from for the duration of a test.
+func withStdin(t *testing.T, r io.Reader) {
+	t.Helper()
+	previous := stdin
+	stdin = r
+	t.Cleanup(func() { stdin = previous })
 }
 
 // The point of the command: the cursor goes, the chunk numbers and the totals stay, so the next
@@ -65,10 +85,10 @@ func TestResetClearsTheCursorAndKeepsTheChunkNumbers(t *testing.T) {
 	savedState(t, dir)
 
 	var out bytes.Buffer
-	if code := run(context.Background(), []string{"reset", "-config", path, "-yes"}, &out, &out); code != 0 {
+	if code := run(context.Background(), []string{"reset", "-config", path, "-yes", "copied"}, &out, &out); code != 0 {
 		t.Fatalf("exit code %d, want 0:\n%s", code, out.String())
 	}
-	st := loadSaved(t, dir)
+	st := loadSaved(t, dir, "copied")
 	if st.Cursor != nil {
 		t.Errorf("cursor is %v, want null", st.Cursor)
 	}
@@ -90,14 +110,127 @@ func TestResetRefusesAJobThatDoesNotCopy(t *testing.T) {
 	savedState(t, dir)
 
 	var out bytes.Buffer
-	if code := run(context.Background(), []string{"reset", "-config", path, "-yes"}, &out, &out); code != 1 {
+	if code := run(context.Background(), []string{"reset", "-config", path, "-yes", "copied"}, &out, &out); code != 1 {
 		t.Fatalf("exit code %d, want 1:\n%s", code, out.String())
 	}
 	if !strings.Contains(out.String(), "only a copy job") {
 		t.Errorf("the refusal does not say why:\n%s", out.String())
 	}
-	if st := loadSaved(t, dir); st.Cursor == nil {
+	if st := loadSaved(t, dir, "copied"); st.Cursor == nil {
 		t.Error("the cursor was cleared for a job that does not copy")
+	}
+}
+
+// Without a job name, reset would take every copy job in the config and copy every table again.
+func TestResetNeedsAJobName(t *testing.T) {
+	dir := t.TempDir()
+	path := resetConfig(t, dir, "copy")
+	savedState(t, dir)
+
+	var out bytes.Buffer
+	if code := run(context.Background(), []string{"reset", "-config", path, "-yes"}, &out, &out); code != 2 {
+		t.Fatalf("exit code %d, want 2:\n%s", code, out.String())
+	}
+	if !strings.Contains(out.String(), "needs a job name") {
+		t.Errorf("the refusal does not say why:\n%s", out.String())
+	}
+	if st := loadSaved(t, dir, "copied"); st.Cursor == nil {
+		t.Error("the cursor was cleared without a job name")
+	}
+}
+
+// A run keeps its own state in memory and writes it back at its next checkpoint, so a reset during
+// a run would be undone and the rows it was meant to pick up would be skipped.
+func TestResetRefusesARunningJob(t *testing.T) {
+	dir := t.TempDir()
+	path := resetConfig(t, dir, "copy")
+	saveState(t, dir, core.State{Job: "copied", Status: core.StatusRunning, Cursor: 42, NextSeq: 7, Rows: 900})
+
+	var out bytes.Buffer
+	if code := run(context.Background(), []string{"reset", "-config", path, "-yes", "copied"}, &out, &out); code != 1 {
+		t.Fatalf("exit code %d, want 1:\n%s", code, out.String())
+	}
+	if !strings.Contains(out.String(), "in progress") {
+		t.Errorf("the refusal does not say why:\n%s", out.String())
+	}
+	if st := loadSaved(t, dir, "copied"); st.Cursor == nil {
+		t.Error("the cursor was cleared while a run was in progress")
+	}
+}
+
+// Ctrl-C at the question must stop the command without touching the state.
+func TestResetStopsAtCtrlC(t *testing.T) {
+	dir := t.TempDir()
+	path := resetConfig(t, dir, "copy")
+	savedState(t, dir)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	withStdin(t, strings.NewReader("y\n"))
+
+	var out bytes.Buffer
+	if code := run(ctx, []string{"reset", "-config", path, "copied"}, &out, &out); code != 1 {
+		t.Fatalf("exit code %d, want 1:\n%s", code, out.String())
+	}
+	if st := loadSaved(t, dir, "copied"); st.Cursor == nil {
+		t.Error("the cursor was cleared after the context was cancelled")
+	}
+}
+
+// readingState saves a newer state the first time it is read, as a run finishing during the
+// question would.
+type readingState struct {
+	t    *testing.T
+	dir  string
+	read bool
+}
+
+func (r *readingState) Read(p []byte) (int, error) {
+	if !r.read {
+		r.read = true
+		saveState(r.t, r.dir, core.State{Job: "copied", Status: core.StatusCompleted, Cursor: 43, NextSeq: 9, Rows: 1200})
+	}
+	return strings.NewReader("y\n").Read(p)
+}
+
+// The state is read again after the answer: writing back the copy read before the question would
+// lower next_seq and let the next run overwrite chunks that are already archived.
+func TestResetRefusesWhenTheJobChangedWhileAsking(t *testing.T) {
+	dir := t.TempDir()
+	path := resetConfig(t, dir, "copy")
+	savedState(t, dir)
+	withStdin(t, &readingState{t: t, dir: dir})
+
+	var out bytes.Buffer
+	if code := run(context.Background(), []string{"reset", "-config", path, "copied"}, &out, &out); code != 1 {
+		t.Fatalf("exit code %d, want 1:\n%s", code, out.String())
+	}
+	if !strings.Contains(out.String(), "changed while the question was open") {
+		t.Errorf("the refusal does not say why:\n%s", out.String())
+	}
+	st := loadSaved(t, dir, "copied")
+	if st.NextSeq != 9 {
+		t.Errorf("next_seq is %d, want the newer 9", st.NextSeq)
+	}
+}
+
+// One reader for the whole command: a scanner per job would read ahead and swallow the answer
+// meant for the job after it.
+func TestResetAnswersReachEveryJob(t *testing.T) {
+	dir := t.TempDir()
+	path := resetConfig(t, dir, "copy", "one", "two")
+	saveState(t, dir, core.State{Job: "one", Status: core.StatusPartial, Cursor: 1, NextSeq: 3})
+	saveState(t, dir, core.State{Job: "two", Status: core.StatusPartial, Cursor: 2, NextSeq: 4})
+	withStdin(t, strings.NewReader("y\ny\n"))
+
+	var out bytes.Buffer
+	if code := run(context.Background(), []string{"reset", "-config", path, "one", "two"}, &out, &out); code != 0 {
+		t.Fatalf("exit code %d, want 0:\n%s", code, out.String())
+	}
+	for _, job := range []string{"one", "two"} {
+		if st := loadSaved(t, dir, job); st.Cursor != nil {
+			t.Errorf("%s: cursor is %v, want null", job, st.Cursor)
+		}
 	}
 }
 
@@ -105,7 +238,6 @@ func TestResetRefusesAJobThatDoesNotCopy(t *testing.T) {
 func TestResetAsksBeforeItClearsTheCursor(t *testing.T) {
 	dir := t.TempDir()
 	path := resetConfig(t, dir, "copy")
-	savedState(t, dir)
 
 	for _, tc := range []struct {
 		answer string
@@ -117,21 +249,46 @@ func TestResetAsksBeforeItClearsTheCursor(t *testing.T) {
 	} {
 		t.Run(tc.answer, func(t *testing.T) {
 			savedState(t, dir) // each case starts from a job that still has its cursor
-			previous := stdin
-			stdin = strings.NewReader(tc.answer)
-			t.Cleanup(func() { stdin = previous })
+			withStdin(t, strings.NewReader(tc.answer))
 
 			var out bytes.Buffer
-			if code := run(context.Background(), []string{"reset", "-config", path}, &out, &out); code != 0 {
+			if code := run(context.Background(), []string{"reset", "-config", path, "copied"}, &out, &out); code != 0 {
 				t.Fatalf("exit code %d, want 0:\n%s", code, out.String())
 			}
 			if !strings.Contains(out.String(), "Reset it?") {
 				t.Errorf("the command does not ask:\n%s", out.String())
 			}
-			cleared := loadSaved(t, dir).Cursor == nil
+			cleared := loadSaved(t, dir, "copied").Cursor == nil
 			if cleared != tc.want {
 				t.Errorf("cursor cleared: %v, want %v (answer %q)", cleared, tc.want, tc.answer)
 			}
 		})
+	}
+}
+
+// A job whose storage was copied or renamed must not write over the state of the job named inside
+// the file it holds.
+func TestResetWritesOnlyTheNamedJobsState(t *testing.T) {
+	dir := t.TempDir()
+	path := resetConfig(t, dir, "copy", "a", "b")
+	saveState(t, dir, core.State{Job: "a", Status: core.StatusPartial, Cursor: 5, NextSeq: 6})
+	// b holds a copy of a's storage: the state file inside b says "a".
+	copied, err := os.ReadFile(filepath.Join(dir, "sink", "a", "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "sink", "b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "sink", "b", "state.json"), copied, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	if code := run(context.Background(), []string{"reset", "-config", path, "-yes", "b"}, &out, &out); code != 0 {
+		t.Fatalf("exit code %d, want 0:\n%s", code, out.String())
+	}
+	if st := loadSaved(t, dir, "a"); st.Cursor == nil {
+		t.Error("a's state was overwritten by a reset of b")
 	}
 }
