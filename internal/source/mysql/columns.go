@@ -125,15 +125,16 @@ func (s *Source) param(name string) string {
 
 // fields completes the select list of a query. If the table needs checks, it
 // adds a last column for them, which query reads and removes. That holds the
-// index of a column whose text would be changed, or NULL.
-func (s *Source) fields(list string) string {
+// index of a column whose text would be changed, or NULL. Set all unless the
+// list has only the columns that rows are walked by.
+func (s *Source) fields(list string, all bool) string {
 	if !s.checked {
 		return list
 	}
 	var cases string
 	for i, c := range s.columns {
 		walked := strings.EqualFold(c.name, s.cfg.Key) || strings.EqualFold(c.name, s.cfg.OrderBy)
-		if c.charset != "" && (walked || list == "*") {
+		if c.charset != "" && (walked || all) {
 			cases += fmt.Sprintf(" WHEN %s THEN %d", c.changed(walked), i)
 		}
 	}

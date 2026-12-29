@@ -66,6 +66,8 @@ affected and are read without this check.
   could select a different row. In other columns both are archived as the same character,
   and the archive does not show which code was stored.
 
+The column types are read when a job starts. Do not change the table's columns while it runs.
+
 Do not run the same job twice at the same time. The Helm chart prevents this.
 
 ## Avoiding slow primary-key scans

@@ -96,7 +96,7 @@ func (s *Source) prepare(ctx context.Context) error {
 	}
 	if !remembersAutoIncrement(version) {
 		key := quote(s.cfg.Key)
-		last, err := s.query(ctx, "SELECT "+s.fields(key)+" FROM "+quote(s.cfg.Table)+" ORDER BY "+key+" DESC LIMIT 1", nil)
+		last, err := s.query(ctx, "SELECT "+s.fields(key, false)+" FROM "+quote(s.cfg.Table)+" ORDER BY "+key+" DESC LIMIT 1", nil)
 		if err != nil {
 			return err
 		}
@@ -191,7 +191,7 @@ func (s *Source) selectQuery(cursor, through any, limit int) (string, []any, err
 		return "", nil, err
 	}
 	conds, args = append(conds, walk...), append(args, walkArgs...)
-	q := "SELECT " + s.fields("*") + " FROM " + quote(s.cfg.Table)
+	q := "SELECT " + s.fields("*", true) + " FROM " + quote(s.cfg.Table)
 	if len(conds) > 0 {
 		q += " WHERE " + strings.Join(conds, " AND ")
 	}
@@ -216,7 +216,7 @@ func (s *Source) seek(ctx context.Context, after, through any, n int) (any, erro
 	if err != nil {
 		return nil, err
 	}
-	q := "SELECT " + s.fields(s.order("")) + " FROM " + quote(s.cfg.Table)
+	q := "SELECT " + s.fields(s.order(""), false) + " FROM " + quote(s.cfg.Table)
 	if len(conds) > 0 {
 		q += " WHERE " + strings.Join(conds, " AND ")
 	}

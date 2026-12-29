@@ -27,14 +27,14 @@ func TestFields(t *testing.T) {
 	id := column{name: "id", param: "?"}
 	note := column{name: "note", param: "?", charset: "gbk"}
 	s := &Source{cfg: Config{Key: "id"}, columns: []column{id}}
-	if got := s.fields("*"); got != "*" {
+	if got := s.fields("*", true); got != "*" {
 		t.Errorf("got %s", got)
 	}
 	s.columns, s.checked = []column{id, note}, true
-	if got, want := s.fields("*"), "*, CASE WHEN "+note.changed(false)+" THEN 1 END"; got != want {
+	if got, want := s.fields("*", true), "*, CASE WHEN "+note.changed(false)+" THEN 1 END"; got != want {
 		t.Errorf("got  %s\nwant %s", got, want)
 	}
-	if got := s.fields("`id`"); got != "`id`, NULL" {
+	if got := s.fields("`id`", false); got != "`id`, NULL" {
 		t.Errorf("got %s", got)
 	}
 }
