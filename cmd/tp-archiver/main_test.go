@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/tupora/tp-archiver/internal/config"
 	"github.com/tupora/tp-archiver/internal/core"
 	"github.com/tupora/tp-archiver/internal/sink/local"
 )
@@ -50,6 +51,27 @@ jobs:
 					t.Errorf("the password is repeated:\n%s", out.String())
 				}
 			})
+		}
+	}
+}
+
+// TestMySQLConfig checks that only a purge with order_by reads just the keys. An
+// archive that did so would store no other columns and then delete the rows.
+func TestMySQLConfig(t *testing.T) {
+	for _, tc := range []struct {
+		mode, orderBy string
+		keys, deletes bool
+	}{
+		{"purge", "at", true, true},
+		{"purge", "", false, true},
+		{"archive", "at", false, true},
+		{"archive", "", false, true},
+		{"copy", "at", false, false}, // the config refuses this one, too
+		{"copy", "", false, false},
+	} {
+		c := mysqlConfig(config.Job{Mode: tc.mode, MaxChunkMB: 16, Source: config.Source{OrderBy: tc.orderBy}}, "", "")
+		if c.KeysOnly != tc.keys || c.Deletes != tc.deletes || c.MaxChunkBytes != 16<<20 {
+			t.Errorf("%+v: got KeysOnly %v, Deletes %v, MaxChunkBytes %d", tc, c.KeysOnly, c.Deletes, c.MaxChunkBytes)
 		}
 	}
 }
