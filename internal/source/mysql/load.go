@@ -12,8 +12,8 @@ import (
 const farApart = 100
 
 // minLoadPool is the smallest buffer pool, in bytes, with which rows are loaded
-// ahead. With 128 MB, reading during a delete made the server load many pages
-// twice.
+// ahead. With 128 MB there was no clear gain, and reading during a delete can
+// make the server load many pages twice.
 const minLoadPool = 256 << 20
 
 // canLoadRows reports whether the server has enough memory to load rows ahead.
