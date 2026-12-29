@@ -146,7 +146,7 @@ func TestColumnGrants(t *testing.T) {
 	exec("DROP USER IF EXISTS tp_test_grants")
 	exec("CREATE USER tp_test_grants IDENTIFIED BY 'test'")
 	defer exec("DROP USER tp_test_grants")
-	exec("GRANT SELECT (id, a), DELETE ON tp_test_invisible TO tp_test_grants")
+	exec("GRANT SELECT (id, a), UPDATE (secret), DELETE ON tp_test_invisible TO tp_test_grants") // UPDATE shows the user that secret exists
 	user, err := mysql.ParseDSN(dsn)
 	if err != nil {
 		t.Fatal(err)
@@ -163,8 +163,8 @@ func TestColumnGrants(t *testing.T) {
 		return s, c, err
 	}
 	_, c, err := read(false)
-	if err == nil {
-		t.Fatalf("read only the columns %v, without an error", c.Columns)
+	if err == nil || !strings.Contains(err.Error(), "may be hidden") {
+		t.Fatalf("got the chunk %v and the error %v", c, err)
 	}
 	t.Log(err)
 

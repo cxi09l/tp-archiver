@@ -68,9 +68,6 @@ type Source struct {
 	columns []column
 	// checked says that text in some columns has to be checked, see fields.
 	checked bool
-	// hiddenKey says that one of the columns is a primary key that the server
-	// does not list.
-	hiddenKey bool
 	// keyParam stands for a key in a delete. It is set once, because rows are
 	// deleted while a reader may be replacing columns.
 	keyParam string
@@ -105,21 +102,8 @@ func (s *Source) prepare(ctx context.Context) error {
 			return fmt.Errorf("replica: %w", err)
 		}
 	}
-	if !s.cfg.Purge {
-		if err := s.checkGrants(ctx); err != nil {
-			return err
-		}
-	}
 	if _, err := s.refresh(ctx); err != nil {
 		return err
-	}
-	if s.hiddenKey, err = s.hidesKey(ctx); err != nil {
-		return err
-	}
-	if s.hiddenKey {
-		if _, err := s.refresh(ctx); err != nil {
-			return err
-		}
 	}
 	s.keyParam = s.param(s.cfg.Key)
 	if !s.cfg.Deletes {
@@ -231,7 +215,8 @@ func (s *Source) selectQuery(cursor, through any, limit int) (string, []any, err
 	conds, args = append(conds, walk...), append(args, walkArgs...)
 	list := "*"
 	for _, c := range s.columns {
-		if c.invisible {
+		// A purge keeps no copy, and its user may have no right to read them all.
+		if c.invisible && (!s.cfg.Purge || s.walkedBy(c.name)) {
 			list += ", " + quote(c.name)
 		}
 	}
@@ -296,13 +281,10 @@ func (s *Source) lastCursor(c *core.Chunk) (any, error) {
 // key. It cannot be changed.
 const generatedKey = "my_row_id"
 
-// hidesKey reports whether the table has a generated primary key that the
-// server does not list, because show_gipk_in_create_table_and_information_schema
-// is off.
+// hidesKey reports whether a table without a listed my_row_id has a generated
+// primary key after all. The server does not list it when
+// show_gipk_in_create_table_and_information_schema is off.
 func (s *Source) hidesKey(ctx context.Context) (bool, error) {
-	if hasColumn(s.columns, generatedKey) {
-		return false, nil
-	}
 	err := s.selectNothing(ctx, generatedKey)
 	if serverError(err, 1054) || err != nil && s.cfg.Purge {
 		return false, nil
@@ -358,9 +340,14 @@ func (s *Source) readRows(ctx context.Context, cursor, through any, limit int) (
 		if listErr != nil {
 			return nil, 0, listErr
 		}
-		if !changed {
-			return chunk, size, err
+		if changed {
+			continue
 		}
+		if err == nil && !s.cfg.Purge && len(chunk.Columns) != len(s.columns) {
+			return nil, 0, fmt.Errorf("read %d columns of a table that has %d, so the rows cannot be archived safely; were its columns changed just now?",
+				len(chunk.Columns), len(s.columns))
+		}
+		return chunk, size, err
 	}
 }
 

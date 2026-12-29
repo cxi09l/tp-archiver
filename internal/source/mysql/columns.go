@@ -81,7 +81,9 @@ func (c column) changed(walked bool) string {
 }
 
 // refresh describes the table and reports whether its columns are other ones
-// than the last time.
+// than the last time. A column can also be missing because the server hides it
+// from this user or session, so a list that differs is only used after checks
+// for that.
 func (s *Source) refresh(ctx context.Context) (changed bool, err error) {
 	cols, err := s.describe(ctx)
 	if err != nil {
@@ -89,6 +91,31 @@ func (s *Source) refresh(ctx context.Context) (changed bool, err error) {
 	}
 	if slices.Equal(cols, s.columns) {
 		return false, nil
+	}
+	if !s.cfg.Purge {
+		if err := s.checkGrants(ctx); err != nil {
+			return false, err
+		}
+	}
+	if _, listed := find(cols, generatedKey); !listed {
+		hidden, err := s.hidesKey(ctx)
+		if err != nil {
+			return false, err
+		}
+		if hidden {
+			cols = append([]column{{name: generatedKey, param: "?", invisible: true}}, cols...)
+		}
+	}
+	if slices.Equal(cols, s.columns) {
+		return false, nil
+	}
+	for _, old := range s.columns {
+		// Deletes and saved positions depend on the type, and with another one
+		// they could select other rows.
+		now, found := find(cols, old.name)
+		if s.walkedBy(old.name) && (!found || now.param != old.param || now.charset != old.charset) {
+			return false, fmt.Errorf("column %q was changed while the job runs; start the job again", old.name)
+		}
 	}
 	s.columns = cols
 	s.checked = slices.ContainsFunc(cols, func(c column) bool { return c.charset != "" })
@@ -137,14 +164,20 @@ func (s *Source) describe(ctx context.Context) ([]column, error) {
 		c.invisible = strings.Contains(strings.ToUpper(extra), "INVISIBLE")
 		cols = append(cols, c)
 	}
-	if s.hiddenKey && !hasColumn(cols, generatedKey) {
-		cols = append([]column{{name: generatedKey, param: "?", invisible: true}}, cols...)
-	}
 	return cols, rows.Err()
 }
 
-func hasColumn(cols []column, name string) bool {
-	return slices.ContainsFunc(cols, func(c column) bool { return strings.EqualFold(c.name, name) })
+func find(cols []column, name string) (c column, found bool) {
+	i := slices.IndexFunc(cols, func(c column) bool { return strings.EqualFold(c.name, name) })
+	if i < 0 {
+		return column{}, false
+	}
+	return cols[i], true
+}
+
+// walkedBy reports whether rows are walked by the named column.
+func (s *Source) walkedBy(name string) bool {
+	return strings.EqualFold(name, s.cfg.Key) || strings.EqualFold(name, s.cfg.OrderBy)
 }
 
 // param returns what stands for a value of the named column in a condition.
@@ -167,7 +200,7 @@ func (s *Source) fields(list string, all bool) string {
 	}
 	var cases string
 	for i, c := range s.columns {
-		walked := strings.EqualFold(c.name, s.cfg.Key) || strings.EqualFold(c.name, s.cfg.OrderBy)
+		walked := s.walkedBy(c.name)
 		if c.charset != "" && (walked || all) {
 			cases += fmt.Sprintf(" WHEN %s THEN %d", c.changed(walked), i)
 		}
