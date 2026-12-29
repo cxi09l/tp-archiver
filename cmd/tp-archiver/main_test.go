@@ -70,8 +70,8 @@ func TestMySQLConfig(t *testing.T) {
 		{"copy", "", false, false},
 	} {
 		c := mysqlConfig(config.Job{Mode: tc.mode, MaxChunkMB: 16, Source: config.Source{OrderBy: tc.orderBy}}, "", "")
-		if c.KeysOnly != tc.keys || c.Deletes != tc.deletes || c.MaxChunkBytes != 16<<20 {
-			t.Errorf("%+v: got KeysOnly %v, Deletes %v, MaxChunkBytes %d", tc, c.KeysOnly, c.Deletes, c.MaxChunkBytes)
+		if c.KeysOnly != tc.keys || c.Deletes != tc.deletes || c.Purge != (tc.mode == "purge") || c.MaxChunkBytes != 16<<20 {
+			t.Errorf("%+v: got KeysOnly %v, Deletes %v, Purge %v, MaxChunkBytes %d", tc, c.KeysOnly, c.Deletes, c.Purge, c.MaxChunkBytes)
 		}
 	}
 }

@@ -202,6 +202,7 @@ func mysqlConfig(j config.Job, dsn, replica string) mysql.Config {
 		OrderBy:    c.OrderBy,
 		ScanWindow: c.ScanWindow,
 		Deletes:    j.Mode != "copy",
+		Purge:      j.Mode == "purge",
 		// Only a purge may do this: an archive would lose the other columns.
 		// Without order_by, reading only keys makes purging slower: MySQL may then
 		// pick another index over reading the table in order, and each delete has to
