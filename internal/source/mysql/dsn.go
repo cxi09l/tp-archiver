@@ -3,7 +3,10 @@ package mysql
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/go-sql-driver/mysql"
@@ -28,36 +31,47 @@ func open(dsn string) (*sql.DB, error) {
 	if err := cfg.Apply(mysql.TinyInt1IsBool(false)); err != nil {
 		return nil, err
 	}
+	// Without a scope, @@ sets the isolation level of the next transaction only,
+	// which checkSession cannot see.
+	for name, value := range cfg.Params {
+		set := strings.ToLower(strings.ReplaceAll(name+"="+value, "`", ""))
+		for _, isolation := range []string{"@@transaction_isolation", "@@tx_isolation"} {
+			if strings.Contains(set, isolation) {
+				return nil, fmt.Errorf("%s cannot be checked; remove the @@ in the DSN", isolation)
+			}
+		}
+	}
 	conn, err := mysql.NewConnector(cfg)
 	if err != nil {
 		return nil, err
 	}
-	return sql.OpenDB(conn), nil
+	return sql.OpenDB(checkedConnector{conn}), nil
+}
+
+// checkedConnector checks every connection, because the server's configuration
+// can change while a job runs.
+type checkedConnector struct{ driver.Connector }
+
+func (c checkedConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.Connector.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkSession(ctx, conn); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return conn, nil
 }
 
 // checkSession refuses settings that make the server change values. It asks the
 // server for them, because the DSN can set them in many ways, and the server's
 // own configuration can too.
-func checkSession(ctx context.Context, db *sql.DB) error {
-	rows, err := db.QueryContext(ctx, `SHOW SESSION VARIABLES WHERE Variable_name IN ('character_set_client',
-		'character_set_connection', 'character_set_results', 'sql_mode', 'transaction_isolation', 'tx_isolation')`)
+func checkSession(ctx context.Context, conn driver.Conn) error {
+	vars, err := sessionVariables(ctx, conn)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	vars := map[string]string{}
-	for rows.Next() {
-		var name string
-		var value sql.NullString
-		if err := rows.Scan(&name, &value); err != nil {
-			return err
-		}
-		vars[strings.ToLower(name)] = strings.ToUpper(value.String)
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-
 	// The results are what is archived. The other two apply to the keys that
 	// rows are deleted by.
 	for _, name := range []string{"character_set_results", "character_set_client", "character_set_connection"} {
@@ -67,12 +81,55 @@ func checkSession(ctx context.Context, db *sql.DB) error {
 		}
 	}
 	if strings.Contains(vars["sql_mode"], "PAD_CHAR_TO_FULL_LENGTH") {
-		return fmt.Errorf("sql_mode has PAD_CHAR_TO_FULL_LENGTH, which adds spaces to CHAR values; set a sql_mode without it in the DSN")
+		return errors.New("sql_mode has PAD_CHAR_TO_FULL_LENGTH, which adds spaces to CHAR values; set a sql_mode without it in the DSN")
 	}
 	for _, name := range []string{"transaction_isolation", "tx_isolation"} { // the second is the older name
 		if vars[name] == "READ-UNCOMMITTED" {
 			return fmt.Errorf("%s is READ-UNCOMMITTED, which reads values that may never be committed; set another one in the DSN", name)
 		}
 	}
+	if vars["autocommit"] != "ON" {
+		return errors.New("autocommit is off, so reads can be out of date and deletes are not kept; set autocommit=1 in the DSN")
+	}
+	// Only MariaDB has this one.
+	if v := vars["system_versioning_asof"]; v != "" && v != "DEFAULT" {
+		return errors.New("system_versioning_asof is set, which reads old versions of rows; remove it, or set system_versioning_asof=DEFAULT in the DSN")
+	}
 	return nil
+}
+
+// sessionVariables returns the settings that checkSession needs, in upper case.
+// Those that the server does not know are missing.
+func sessionVariables(ctx context.Context, conn driver.Conn) (map[string]string, error) {
+	q, ok := conn.(driver.QueryerContext)
+	if !ok {
+		return nil, fmt.Errorf("cannot query with a %T", conn)
+	}
+	rows, err := q.QueryContext(ctx, `SHOW SESSION VARIABLES WHERE Variable_name IN ('character_set_client',
+		'character_set_connection', 'character_set_results', 'sql_mode', 'transaction_isolation', 'tx_isolation',
+		'autocommit', 'system_versioning_asof')`, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	vars := map[string]string{}
+	row := make([]driver.Value, len(rows.Columns()))
+	for {
+		if err := rows.Next(row); err == io.EOF {
+			return vars, nil
+		} else if err != nil {
+			return nil, err
+		}
+		if len(row) != 2 {
+			return nil, fmt.Errorf("SHOW VARIABLES returned %d columns", len(row))
+		}
+		vars[strings.ToLower(text(row[0]))] = strings.ToUpper(text(row[1]))
+	}
+}
+
+func text(v driver.Value) string {
+	if b, ok := v.([]byte); ok {
+		return string(b)
+	}
+	return fmt.Sprint(v)
 }
