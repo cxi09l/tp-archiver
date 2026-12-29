@@ -55,8 +55,9 @@ holds the version that was read. Choose a `where` that selects rows nobody edits
 **A job stops with an error at text that does not convert to Unicode exactly.** The error
 names the column, and the chunk with that row is not archived or deleted. This can happen
 in every mode, but only with older character sets such as `gbk`, `big5`, `cp932`, `euckr`,
-`cp1251` and `ascii`. The UTF-8 and UTF-16 character sets and `latin1` are not affected
-and are read without this check.
+`cp1251` and `ascii`. Checking them made reading two to four times slower in a small test,
+by a few microseconds per row. The UTF-8 and UTF-16 character sets and `latin1` are not
+affected and are read without this check.
 
 - Some stored codes have no Unicode character, and the server would return `?` for them.
   Correct those rows, or leave them out with `where`.

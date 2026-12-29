@@ -126,6 +126,51 @@ func TestExactDecimalKeys(t *testing.T) {
 	}
 }
 
+// TestExactParts reads a table in parts, with keys that need exact comparison
+// and text that needs checks.
+func TestExactParts(t *testing.T) {
+	for _, typ := range []string{"DECIMAL(20,0)", "VARCHAR(20) CHARACTER SET gbk"} {
+		for _, orderBy := range []string{"", "k2"} {
+			t.Run(typ+" "+orderBy, func(t *testing.T) {
+				_, dsn, exec := exactTable(t, "k "+typ+" PRIMARY KEY, k2 "+typ+" NOT NULL, n INT, note TEXT CHARACTER SET gbk, KEY (k2)")
+				numbered(exec, "1000000000000000", "")
+				ctx := context.Background()
+				next := openExact(t, Config{DSN: dsn, Key: "k", OrderBy: orderBy, ScanWindow: 300}).Split(30)
+				seen, parts := map[any]bool{}, 0
+				for ; parts < 100; parts++ {
+					p, err := next(ctx)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if p == nil {
+						break
+					}
+					var cursor any
+					for {
+						c, err := p.ReadChunk(ctx, cursor, 30)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if c == nil {
+							break
+						}
+						cursor = c.Cursor
+						for _, key := range c.Keys {
+							if seen[key] {
+								t.Fatalf("row %v was read twice", key)
+							}
+							seen[key] = true
+						}
+					}
+				}
+				if len(seen) != 1000 || parts != 4 {
+					t.Fatalf("read %d rows in %d parts, want 1000 in 4", len(seen), parts)
+				}
+			})
+		}
+	}
+}
+
 // TestExactHighestKeyKept covers the comparison with keepFrom.
 func TestExactHighestKeyKept(t *testing.T) {
 	db, dsn, exec := exactTable(t, "k DECIMAL(20,0) PRIMARY KEY, k2 DECIMAL(20,0), n INT")
