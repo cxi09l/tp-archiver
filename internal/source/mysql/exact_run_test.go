@@ -42,6 +42,7 @@ func TestExactRun(t *testing.T) {
 					exec("UPDATE tp_test_exact SET note = _gbk 0xA140 WHERE n = 500")
 				}
 				tc.cfg.DSN, tc.cfg.Key = dsn, "k"
+				tc.cfg.Purge = tc.mode == core.ModePurge
 				s := openExact(t, tc.cfg)
 				sink, err := local.New(t.TempDir())
 				if err != nil {

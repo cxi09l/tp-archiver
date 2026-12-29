@@ -207,6 +207,7 @@ func mysqlConfig(j config.Job, dsn, replica string) mysql.Config {
 		OrderBy:    c.OrderBy,
 		ScanWindow: c.ScanWindow,
 		Deletes:    j.Mode != "copy",
+		Purge:      j.Mode == "purge",
 		KeysOnly:   keysOnly,
 		// Several workers already load rows at the same time. Doing more would
 		// put more load on the server than the setting asks for.
