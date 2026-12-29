@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,47 @@ import (
 	"github.com/tupora/tp-archiver/internal/core"
 	"github.com/tupora/tp-archiver/internal/sink/local"
 )
+
+// TestDSNInPlaceOfVariableNameIsNotRepeated checks every command that loads the
+// config when someone writes a DSN where the name of a variable belongs.
+func TestDSNInPlaceOfVariableNameIsNotRepeated(t *testing.T) {
+	const dsn = "root:FAKE@tcp(127.0.0.1:1)/db"
+	t.Setenv("TP_TEST_DSN", dsn)
+	// Nothing here should get as far as using the context.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	for setting, names := range map[string]string{
+		"source.dsn_env":         `dsn_env: "` + dsn + `"`,
+		"source.replica_dsn_env": `dsn_env: TP_TEST_DSN, replica_dsn_env: "` + dsn + `"`,
+	} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "config.yaml")
+		cfg := `
+jobs:
+  - name: bad
+    source: {driver: mysql, ` + names + `, table: t, key: id}
+    sink: {driver: local, path: "` + filepath.ToSlash(dir) + `"}
+`
+		if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, cmd := range []string{"validate", "run", "status", "tui"} {
+			t.Run(setting+" "+cmd, func(t *testing.T) {
+				var out bytes.Buffer
+				if code := run(ctx, []string{cmd, "-config", path}, &out, &out); code != 2 {
+					t.Errorf("exit code %d, want 2", code)
+				}
+				if !strings.Contains(out.String(), setting+" must be") {
+					t.Errorf("the error does not name %s:\n%s", setting, out.String())
+				}
+				if strings.Contains(out.String(), "FAKE") {
+					t.Errorf("the password is repeated:\n%s", out.String())
+				}
+			})
+		}
+	}
+}
 
 func TestCLI(t *testing.T) {
 	dir := t.TempDir()
@@ -62,5 +104,46 @@ jobs:
 				}
 			}
 		})
+	}
+}
+
+// TestMalformedDSNIsNotRepeated checks that no part of a malformed DSN reaches
+// the log, the files next to the archive, or the status that the TUI also shows.
+func TestMalformedDSNIsNotRepeated(t *testing.T) {
+	t.Setenv("TP_TEST_BAD_DSN", "root:FAKE1/FAKE2@tcp(127.0.0.1:1)")
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	dir := t.TempDir()
+	cfg := `
+jobs:
+  - name: bad
+    source: {driver: mysql, dsn_env: TP_TEST_BAD_DSN, table: t, key: id}
+    sink: {driver: local, path: "` + filepath.ToSlash(dir) + `"}
+`
+	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if code := run(context.Background(), []string{"run", "-config", path}, &out, &out); code != 1 {
+		t.Errorf("run: exit code %d, want 1", code)
+	}
+	if !strings.Contains(out.String(), "job failed") {
+		t.Errorf("the failure is not logged:\n%s", out.String())
+	}
+	if code := run(context.Background(), []string{"status", "-config", path}, &out, &out); code != 0 {
+		t.Errorf("status: exit code %d, want 0", code)
+	}
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		data, err := os.ReadFile(p)
+		out.Write(data)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "FAKE") {
+		t.Errorf("part of the password is repeated:\n%s", out.String())
 	}
 }
