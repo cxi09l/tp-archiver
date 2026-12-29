@@ -52,6 +52,16 @@ Deletes repeat the `where` condition, so a row that no longer matches is kept. A
 that is edited between read and delete but still matches is deleted, and the archive
 holds the version that was read. Choose a `where` that selects rows nobody edits.
 
+Invisible columns are archived too, after the visible ones. That includes MySQL's generated
+primary key `my_row_id`. Two cases differ:
+
+- Give the job's user SELECT on the whole table. If it has SELECT only on some columns,
+  MySQL 8.0 and later hide the other invisible columns from the job. They are then
+  **deleted without being archived**, and without an error.
+- MariaDB keeps deleted rows of a system-versioned table in the table's history, with
+  their `row_start` and `row_end`. The archive holds those two only if the table declares
+  them as columns.
+
 Do not run the same job twice at the same time. The Helm chart prevents this.
 
 ## Avoiding slow primary-key scans

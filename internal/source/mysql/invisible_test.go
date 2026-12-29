@@ -1,6 +1,7 @@
 package mysql
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -52,13 +53,14 @@ func invisibleTestDB(t *testing.T) (db *sql.DB, dsn string, exec func(string)) {
 // TestInvisibleColumns checks on MySQL that a row is only deleted when the
 // archive holds all its columns, including those that SELECT * leaves out.
 func TestInvisibleColumns(t *testing.T) {
-	const generatedKey = "SET SESSION sql_generate_invisible_primary_key = ON"
+	const generate = "SET SESSION sql_generate_invisible_primary_key = ON"
 	for _, tc := range []struct {
 		name  string
 		needs string // a statement that fails with "unknown variable" on servers without the feature
 		table string
 		key   string
-		param string // set to OFF in the job's DSN
+		param string    // set to OFF in the job's DSN
+		mode  core.Mode // archive if empty
 		want  string
 	}{
 		{name: "invisible", table: "(id INT PRIMARY KEY, secret INT INVISIBLE, a INT)", key: "id",
@@ -69,15 +71,16 @@ func TestInvisibleColumns(t *testing.T) {
 			want: `{"id":1,"a":2,"secret":3,"s":3,"v":4}`},
 		{name: "invisible key", table: "(id INT INVISIBLE DEFAULT 0 PRIMARY KEY, a INT, secret INT)", key: "id",
 			want: `{"a":2,"secret":3,"id":1}`},
-		{name: "generated primary key", needs: generatedKey, table: "(id INT, a INT, secret INT)", key: "my_row_id",
+		{name: "generated primary key", needs: generate, table: "(id INT, a INT, secret INT)", key: "my_row_id",
 			want: `{"id":1,"a":2,"secret":3,"my_row_id":1}`},
-		{name: "generated primary key, another key used", needs: generatedKey, table: "(id INT NOT NULL UNIQUE, a INT, secret INT)", key: "id",
+		{name: "generated primary key, another key used", needs: generate, table: "(id INT NOT NULL UNIQUE, a INT, secret INT)", key: "id",
 			want: `{"id":1,"a":2,"secret":3,"my_row_id":1}`},
-		{name: "generated primary key, hidden by the server", needs: generatedKey, table: "(id INT NOT NULL UNIQUE, a INT, secret INT INVISIBLE)", key: "id",
+		{name: "generated primary key, hidden by the server", needs: generate, table: "(id INT NOT NULL UNIQUE, a INT, secret INT INVISIBLE)", key: "id",
 			param: "show_gipk_in_create_table_and_information_schema",
 			want:  `{"id":1,"a":2,"my_row_id":1,"secret":3}`},
 		{name: "visible column with the generated key's name", table: "(id INT PRIMARY KEY, a INT, secret INT, my_row_id INT DEFAULT 5)", key: "id",
 			want: `{"id":1,"a":2,"secret":3,"my_row_id":5}`},
+		{name: "purge", mode: core.ModePurge, table: "(id INT INVISIBLE DEFAULT 0 PRIMARY KEY, a INT, secret INT INVISIBLE)", key: "id"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -111,13 +114,16 @@ func TestInvisibleColumns(t *testing.T) {
 				t.Fatal(err)
 			}
 			r := &core.Runner{Source: s, Sink: sink, Encoder: format.JSONL{},
-				Options: core.Options{Job: "job", Mode: core.ModeArchive, ChunkSize: 10}}
+				Options: core.Options{Job: "job", Mode: cmp.Or(tc.mode, core.ModeArchive), ChunkSize: 10}}
 			st, err := r.Run(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if st.Deleted != 1 {
 				t.Fatalf("deleted %d rows", st.Deleted)
+			}
+			if tc.mode == core.ModePurge {
+				return
 			}
 			got, err := sink.Get(ctx, "job/chunk-00000000.jsonl")
 			if err != nil {
@@ -136,7 +142,7 @@ func TestInvisibleColumnsChange(t *testing.T) {
 	ctx := context.Background()
 	_, dsn, exec := invisibleTestDB(t)
 	exec("CREATE TABLE tp_test_invisible (id INT PRIMARY KEY, a INT)")
-	exec("INSERT INTO tp_test_invisible VALUES (1, 1), (2, 2), (3, 3), (4, 4)")
+	exec("INSERT INTO tp_test_invisible VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6)")
 	s, err := Open(ctx, Config{DSN: dsn, Table: "tp_test_invisible", Key: "id", Deletes: true})
 	if err != nil {
 		t.Fatal(err)
@@ -152,6 +158,8 @@ func TestInvisibleColumnsChange(t *testing.T) {
 		{"ALTER TABLE tp_test_invisible ADD late INT INVISIBLE DEFAULT 7", []string{"id", "a", "late"}},
 		{"ALTER TABLE tp_test_invisible ADD later INT DEFAULT 8", []string{"id", "a", "later", "late"}},
 		{"ALTER TABLE tp_test_invisible MODIFY late INT DEFAULT 7", []string{"id", "a", "late", "later"}},
+		{"ALTER TABLE tp_test_invisible ADD gone INT INVISIBLE", []string{"id", "a", "late", "later", "gone"}},
+		{"ALTER TABLE tp_test_invisible DROP gone", []string{"id", "a", "late", "later"}},
 	} {
 		if step.change != "" {
 			exec(step.change)

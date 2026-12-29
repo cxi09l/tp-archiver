@@ -12,6 +12,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -53,6 +54,10 @@ type Source struct {
 	// windowEnd is the last key of the current scan window, or nil if the
 	// next read has to find a new one.
 	windowEnd any
+	// invisible are the columns that SELECT * leaves out, as last listed.
+	invisible []string
+	// hiddenKey says that one of them is a primary key the server does not list.
+	hiddenKey bool
 
 	// A part is a copy of the Source that reads only the rows after one cursor,
 	// up to and including another. Both are nil for the whole table, and after
@@ -80,6 +85,12 @@ func (s *Source) prepare(ctx context.Context) error {
 		if s.replica, err = connect(ctx, s.cfg.ReplicaDSN); err != nil {
 			return fmt.Errorf("replica: %w", err)
 		}
+	}
+	if s.hiddenKey, err = s.hidesKey(ctx); err != nil {
+		return err
+	}
+	if s.invisible, err = s.invisibleColumns(ctx); err != nil {
+		return err
 	}
 	if !s.cfg.Deletes {
 		return nil
@@ -184,7 +195,11 @@ func (s *Source) selectQuery(cursor, through any, limit int) (string, []any, err
 		return "", nil, err
 	}
 	conds, args = append(conds, walk...), append(args, walkArgs...)
-	q := "SELECT * FROM " + quote(s.cfg.Table)
+	q := "SELECT *"
+	for _, col := range s.invisible {
+		q += ", " + quote(col)
+	}
+	q += " FROM " + quote(s.cfg.Table)
 	if len(conds) > 0 {
 		q += " WHERE " + strings.Join(conds, " AND ")
 	}
@@ -236,6 +251,73 @@ func (s *Source) lastCursor(c *core.Chunk) (any, error) {
 	return []any{last[orderIdx], last[keyIdx]}, nil
 }
 
+// generatedKey is the name that MySQL gives to a generated invisible primary
+// key. It cannot be changed.
+const generatedKey = "my_row_id"
+
+// invisibleColumns lists the columns that SELECT * leaves out. MariaDB's
+// implicit row_start and row_end are not among them. They stay in the table's
+// history when the row is deleted.
+func (s *Source) invisibleColumns(ctx context.Context) ([]string, error) {
+	listed, err := s.query(ctx, "SHOW COLUMNS FROM "+quote(s.cfg.Table)+" WHERE Extra LIKE '%INVISIBLE%'", nil)
+	if err != nil {
+		return nil, fmt.Errorf("list invisible columns: %w", err)
+	}
+	var cols []string
+	for _, row := range listed.Rows {
+		cols = append(cols, fmt.Sprint(row[0]))
+	}
+	if s.hiddenKey && !slices.Contains(cols, generatedKey) {
+		cols = append([]string{generatedKey}, cols...)
+	}
+	return cols, nil
+}
+
+// hidesKey reports whether the table has a generated primary key that the
+// server does not list, because show_gipk_in_create_table_and_information_schema
+// is off.
+func (s *Source) hidesKey(ctx context.Context) (bool, error) {
+	listed, err := s.query(ctx, "SHOW COLUMNS FROM "+quote(s.cfg.Table)+" WHERE Field = '"+generatedKey+"'", nil)
+	if err != nil || listed.Len() > 0 {
+		return false, err
+	}
+	_, err = s.query(ctx, "SELECT "+quote(generatedKey)+" FROM "+quote(s.cfg.Table)+" LIMIT 0", nil)
+	if unknownColumn(err) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func unknownColumn(err error) bool {
+	var myErr *mysql.MySQLError
+	return errors.As(err, &myErr) && myErr.Number == 1054
+}
+
+// readRows reads one chunk with all columns of the table. The table can change
+// during a run, so it lists the invisible columns after reading, and reads
+// again if they are not the ones it asked for. Listing them only before would
+// miss a column that is added in between.
+func (s *Source) readRows(ctx context.Context, cursor, through any, limit int) (*core.Chunk, error) {
+	for {
+		q, args, err := s.selectQuery(cursor, through, limit)
+		if err != nil {
+			return nil, err
+		}
+		chunk, err := s.query(ctx, q, args)
+		if err != nil && !unknownColumn(err) || err == nil && chunk.Len() == 0 {
+			return chunk, err
+		}
+		cols, listErr := s.invisibleColumns(ctx)
+		if listErr != nil {
+			return nil, listErr
+		}
+		if slices.Equal(cols, s.invisible) {
+			return chunk, err
+		}
+		s.invisible = cols
+	}
+}
+
 // ReadChunk implements core.Reader.
 func (s *Source) ReadChunk(ctx context.Context, cursor any, limit int) (*core.Chunk, error) {
 	if s.finished {
@@ -255,11 +337,7 @@ func (s *Source) ReadChunk(ctx context.Context, cursor any, limit int) (*core.Ch
 	if through == nil {
 		through = s.through
 	}
-	q, args, err := s.selectQuery(cursor, through, limit)
-	if err != nil {
-		return nil, err
-	}
-	chunk, err := s.query(ctx, q, args)
+	chunk, err := s.readRows(ctx, cursor, through, limit)
 	if err != nil {
 		return nil, err
 	}
