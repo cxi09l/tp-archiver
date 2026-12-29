@@ -306,7 +306,7 @@ func (s *Source) hidesKey(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	err = s.selectNothing(ctx, generatedKey)
-	if unknownColumn(err) || err != nil && s.cfg.Purge {
+	if serverError(err, 1054) || err != nil && s.cfg.Purge {
 		return false, nil
 	}
 	return err == nil, err
@@ -318,10 +318,13 @@ func (s *Source) hidesKey(ctx context.Context) (bool, error) {
 // user may read every column.
 func (s *Source) checkGrants(ctx context.Context) error {
 	err := s.selectNothing(ctx, "tp_archiver_no_such_column")
-	if err == nil || unknownColumn(err) {
+	if serverError(err, 1054) {
 		return nil
 	}
-	return fmt.Errorf("check that every column can be read; the user needs SELECT on the whole table, not on single columns: %w", err)
+	if serverError(err, 1143) {
+		return fmt.Errorf("some columns may be hidden from this user; grant it SELECT on the whole table, not on single columns: %w", err)
+	}
+	return err
 }
 
 func (s *Source) selectNothing(ctx context.Context, col string) error {
@@ -329,9 +332,11 @@ func (s *Source) selectNothing(ctx context.Context, col string) error {
 	return err
 }
 
-func unknownColumn(err error) bool {
+// serverError reports whether err is the MySQL error with this number. 1054 is
+// an unknown column, and 1143 a column that the user may not read.
+func serverError(err error, number uint16) bool {
 	var myErr *mysql.MySQLError
-	return errors.As(err, &myErr) && myErr.Number == 1054
+	return errors.As(err, &myErr) && myErr.Number == number
 }
 
 // readRows reads one chunk with all columns of the table, and returns its
@@ -345,7 +350,7 @@ func (s *Source) readRows(ctx context.Context, cursor, through any, limit int) (
 			return nil, 0, err
 		}
 		chunk, size, err := s.queryUpTo(ctx, q, args, s.cfg.MaxChunkBytes)
-		if s.cfg.KeysOnly || err != nil && !unknownColumn(err) || err == nil && chunk.Len() == 0 {
+		if s.cfg.KeysOnly || err != nil && !serverError(err, 1054) || err == nil && chunk.Len() == 0 {
 			return chunk, size, err
 		}
 		cols, listErr := s.invisibleColumns(ctx)
