@@ -62,15 +62,15 @@ func (s *Sink) Put(ctx context.Context, name string, data []byte) error {
 }
 
 // Get implements core.Sink.
-func (s *Sink) Get(ctx context.Context, name string) ([]byte, error) {
+func (s *Sink) Get(ctx context.Context, name string, w io.Writer) error {
 	obj, err := s.client.GetObject(ctx, s.cfg.Bucket, path.Join(s.cfg.Prefix, name), minio.GetObjectOptions{})
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer obj.Close()
-	data, err := io.ReadAll(obj)
+	_, err = io.Copy(w, obj)
 	if minio.ToErrorResponse(err).Code == "NoSuchKey" {
-		return nil, core.ErrNotFound
+		return core.ErrNotFound
 	}
-	return data, err
+	return err
 }

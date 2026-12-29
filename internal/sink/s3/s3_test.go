@@ -1,8 +1,10 @@
 package s3
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -35,21 +37,22 @@ func TestPutGet(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	if _, err := s.Get(ctx, "job/state.json"); !errors.Is(err, core.ErrNotFound) {
+	if err := s.Get(ctx, "job/state.json", io.Discard); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("got %v, want ErrNotFound", err)
 	}
 	if err := s.Put(ctx, "job/state.json", []byte("hello")); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := s.Get(ctx, "job/state.json"); err != nil || string(got) != "hello" {
-		t.Fatalf("got %q, %v", got, err)
+	var got bytes.Buffer
+	if err := s.Get(ctx, "job/state.json", &got); err != nil || got.String() != "hello" {
+		t.Fatalf("got %q, %v", got.String(), err)
 	}
 	if _, err := backend.HeadObject("archive", "prod/job/state.json"); err != nil {
 		t.Fatalf("prefix was not applied: %v", err)
 	}
 
 	s.cfg.Bucket = "missing"
-	if _, err := s.Get(ctx, "job/state.json"); err == nil || errors.Is(err, core.ErrNotFound) {
+	if err := s.Get(ctx, "job/state.json", io.Discard); err == nil || errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("a missing bucket must be an error, got %v", err)
 	}
 }
