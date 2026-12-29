@@ -52,6 +52,17 @@ Deletes repeat the `where` condition, so a row that no longer matches is kept. A
 that is edited between read and delete but still matches is deleted, and the archive
 holds the version that was read. Choose a `where` that selects rows nobody edits.
 
+Invisible columns are archived too, after the visible ones. That includes MySQL's generated
+primary key `my_row_id`.
+
+- The job's user needs SELECT on the whole table. MySQL hides columns from users who may
+  read only some of them, so `archive` and `copy` jobs stop with an error for such a user.
+- MariaDB keeps deleted rows of a system-versioned table in the table's history, with
+  their `row_start` and `row_end`. The archive holds those two only if the table declares
+  them as columns.
+- If `source.table` is a view, only the view's columns are archived, but the delete removes
+  the whole row of the table behind it.
+
 **A job stops with an error at text that does not convert to Unicode exactly.** The error
 names the column, and the chunk with that row is not archived or deleted. This can happen
 in every mode, but only with older character sets such as `gbk`, `big5`, `cp932`, `euckr`,
@@ -69,7 +80,7 @@ affected and are read without it.
   could select a different row. In other columns both are archived as the same character,
   and the archive does not show which code was stored.
 
-The column types are read when a job starts. Do not change the table's columns while it runs.
+Do not change the table's columns while a job runs.
 
 Do not run the same job twice at the same time. The Helm chart prevents this.
 
@@ -191,6 +202,9 @@ Limits that keep these safe:
 
 - `copy` mode allows neither `order_by` nor more than one worker or reader, because it
   resumes from a saved position and could otherwise skip rows.
+- An ENUM or SET column cannot be `key` or `order_by`: the job stops with an error before
+  it reads any rows. MySQL sorts these columns by member number but compares them with text
+  by alphabet, so rows would be left out. They can be used in `where`.
 - With several `readers`, a run ends at the row that was last when it started. Rows added
   after it wait for the next run. `sleep` applies to each reader, so the total load is
   higher with the same setting. The number may change between runs.
