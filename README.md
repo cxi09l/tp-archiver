@@ -197,6 +197,9 @@ Limits that keep these safe:
 
 - `copy` mode allows neither `order_by` nor more than one worker or reader, because it
   resumes from a saved position and could otherwise skip rows.
+- An ENUM or SET column cannot be `key` or `order_by`: the job stops with an error before
+  it reads any rows. MySQL sorts these columns by member number but compares them with text
+  by alphabet, so rows would be left out. They can be used in `where`.
 - With several `readers`, a run ends at the row that was last when it started. Rows added
   after it wait for the next run. `sleep` applies to each reader, so the total load is
   higher with the same setting. The number may change between runs.
