@@ -185,23 +185,29 @@ func openSource(ctx context.Context, j config.Job) (core.Source, error) {
 	}
 	switch c.Driver {
 	case "mysql":
-		return mysql.Open(ctx, mysql.Config{
-			DSN:        dsn,
-			ReplicaDSN: replica,
-			Table:      c.Table,
-			Key:        c.Key,
-			Where:      c.Where,
-			OrderBy:    c.OrderBy,
-			ScanWindow: c.ScanWindow,
-			Deletes:    j.Mode != "copy",
-			// Without order_by this makes purging slower: MySQL may then pick
-			// another index over reading the table in order, and each delete has
-			// to fetch its pages one by one.
-			KeysOnly:      j.Mode == "purge" && c.OrderBy != "",
-			MaxChunkBytes: j.MaxChunkMB << 20,
-		})
+		return mysql.Open(ctx, mysqlConfig(j, dsn, replica))
 	default:
 		return nil, fmt.Errorf("unknown source driver %q", c.Driver)
+	}
+}
+
+func mysqlConfig(j config.Job, dsn, replica string) mysql.Config {
+	c := j.Source
+	return mysql.Config{
+		DSN:        dsn,
+		ReplicaDSN: replica,
+		Table:      c.Table,
+		Key:        c.Key,
+		Where:      c.Where,
+		OrderBy:    c.OrderBy,
+		ScanWindow: c.ScanWindow,
+		Deletes:    j.Mode != "copy",
+		// Only a purge may do this: an archive would lose the other columns.
+		// Without order_by, reading only keys makes purging slower: MySQL may then
+		// pick another index over reading the table in order, and each delete has to
+		// fetch its pages one by one.
+		KeysOnly:      j.Mode == "purge" && c.OrderBy != "",
+		MaxChunkBytes: j.MaxChunkMB << 20,
 	}
 }
 
