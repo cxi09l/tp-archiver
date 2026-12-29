@@ -1,0 +1,172 @@
+package mysql
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"os"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/go-sql-driver/mysql"
+
+	"github.com/tupora/tp-archiver/internal/core"
+	"github.com/tupora/tp-archiver/internal/format"
+	"github.com/tupora/tp-archiver/internal/sink/local"
+)
+
+// invisibleTestDB connects to the test server with a single connection, so that
+// session variables apply to later statements. It skips the test on servers
+// without invisible columns. See TestArchiveIntegration.
+func invisibleTestDB(t *testing.T) (db *sql.DB, dsn string, exec func(string)) {
+	t.Helper()
+	dsn = os.Getenv("TP_TEST_MYSQL_DSN")
+	if dsn == "" {
+		t.Skip("TP_TEST_MYSQL_DSN is not set")
+	}
+	db, err := connect(context.Background(), dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	db.SetMaxOpenConns(1)
+	exec = func(q string) {
+		t.Helper()
+		if _, err := db.ExecContext(context.Background(), q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	var version string
+	if err := db.QueryRow("SELECT VERSION()").Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if strings.HasPrefix(version, "5.") {
+		t.Skip("no invisible columns in " + version)
+	}
+	exec("DROP TABLE IF EXISTS tp_test_invisible")
+	t.Cleanup(func() { exec("DROP TABLE IF EXISTS tp_test_invisible") })
+	return db, dsn, exec
+}
+
+// TestInvisibleColumns checks on MySQL that a row is only deleted when the
+// archive holds all its columns, including those that SELECT * leaves out.
+func TestInvisibleColumns(t *testing.T) {
+	const generatedKey = "SET SESSION sql_generate_invisible_primary_key = ON"
+	for _, tc := range []struct {
+		name  string
+		needs string // a statement that fails with "unknown variable" on servers without the feature
+		table string
+		key   string
+		param string // set to OFF in the job's DSN
+		want  string
+	}{
+		{name: "invisible", table: "(id INT PRIMARY KEY, secret INT INVISIBLE, a INT)", key: "id",
+			want: `{"id":1,"a":2,"secret":3}`},
+		{name: "quoted name", table: "(id INT PRIMARY KEY, secret INT, a INT, `x``y` INT INVISIBLE DEFAULT 4)", key: "id",
+			want: "{\"id\":1,\"secret\":3,\"a\":2,\"x`y\":4}"},
+		{name: "generated", table: "(id INT PRIMARY KEY, a INT, secret INT, s INT AS (a + 1) STORED INVISIBLE, v INT AS (a + 2) VIRTUAL INVISIBLE)", key: "id",
+			want: `{"id":1,"a":2,"secret":3,"s":3,"v":4}`},
+		{name: "invisible key", table: "(id INT INVISIBLE DEFAULT 0 PRIMARY KEY, a INT, secret INT)", key: "id",
+			want: `{"a":2,"secret":3,"id":1}`},
+		{name: "generated primary key", needs: generatedKey, table: "(id INT, a INT, secret INT)", key: "my_row_id",
+			want: `{"id":1,"a":2,"secret":3,"my_row_id":1}`},
+		{name: "generated primary key, another key used", needs: generatedKey, table: "(id INT NOT NULL UNIQUE, a INT, secret INT)", key: "id",
+			want: `{"id":1,"a":2,"secret":3,"my_row_id":1}`},
+		{name: "generated primary key, hidden by the server", needs: generatedKey, table: "(id INT NOT NULL UNIQUE, a INT, secret INT INVISIBLE)", key: "id",
+			param: "show_gipk_in_create_table_and_information_schema",
+			want:  `{"id":1,"a":2,"my_row_id":1,"secret":3}`},
+		{name: "visible column with the generated key's name", table: "(id INT PRIMARY KEY, a INT, secret INT, my_row_id INT DEFAULT 5)", key: "id",
+			want: `{"id":1,"a":2,"secret":3,"my_row_id":5}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			db, dsn, exec := invisibleTestDB(t)
+			if tc.needs != "" {
+				_, err := db.ExecContext(ctx, tc.needs)
+				if myErr := (*mysql.MySQLError)(nil); errors.As(err, &myErr) && myErr.Number == 1193 {
+					t.Skip(err)
+				} else if err != nil {
+					t.Fatal(err)
+				}
+			}
+			exec("CREATE TABLE tp_test_invisible " + tc.table)
+			exec("INSERT INTO tp_test_invisible (id, a, secret) VALUES (1, 2, 3)")
+			if tc.param != "" {
+				cfg, err := mysql.ParseDSN(dsn)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg.Params = map[string]string{tc.param: "OFF"}
+				dsn = cfg.FormatDSN()
+			}
+
+			s, err := Open(ctx, Config{DSN: dsn, Table: "tp_test_invisible", Key: tc.key, ScanWindow: 100, Deletes: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			sink, err := local.New(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := &core.Runner{Source: s, Sink: sink, Encoder: format.JSONL{},
+				Options: core.Options{Job: "job", Mode: core.ModeArchive, ChunkSize: 10}}
+			st, err := r.Run(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.Deleted != 1 {
+				t.Fatalf("deleted %d rows", st.Deleted)
+			}
+			got, err := sink.Get(ctx, "job/chunk-00000000.jsonl")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.TrimSpace(string(got)) != tc.want {
+				t.Errorf("the row was deleted, but archived as\n%swant\n%s", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestInvisibleColumnsChange checks on MySQL that a change to the table during
+// a run applies to the very next chunk.
+func TestInvisibleColumnsChange(t *testing.T) {
+	ctx := context.Background()
+	_, dsn, exec := invisibleTestDB(t)
+	exec("CREATE TABLE tp_test_invisible (id INT PRIMARY KEY, a INT)")
+	exec("INSERT INTO tp_test_invisible VALUES (1, 1), (2, 2), (3, 3), (4, 4)")
+	s, err := Open(ctx, Config{DSN: dsn, Table: "tp_test_invisible", Key: "id", Deletes: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	var cursor any
+	for _, step := range []struct {
+		change string
+		want   []string
+	}{
+		{"", []string{"id", "a"}},
+		{"ALTER TABLE tp_test_invisible ADD late INT INVISIBLE DEFAULT 7", []string{"id", "a", "late"}},
+		{"ALTER TABLE tp_test_invisible ADD later INT DEFAULT 8", []string{"id", "a", "later", "late"}},
+		{"ALTER TABLE tp_test_invisible MODIFY late INT DEFAULT 7", []string{"id", "a", "late", "later"}},
+	} {
+		if step.change != "" {
+			exec(step.change)
+		}
+		c, err := s.ReadChunk(ctx, cursor, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cursor = c.Cursor
+		var got []string
+		for _, col := range c.Columns {
+			got = append(got, col.Name)
+		}
+		if !reflect.DeepEqual(got, step.want) {
+			t.Errorf("after %q: got columns %v, want %v", step.change, got, step.want)
+		}
+	}
+}
