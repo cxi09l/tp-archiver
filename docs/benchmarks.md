@@ -101,7 +101,9 @@ The key walk's purge times vary too much between runs to say whether `scan_windo
 or hurts there.
 
 These purges read whole rows. Since then, purges with `order_by` read only the key and
-`order_by` columns, which the index on the date holds. That made most of them [faster](pt-archiver-comparison.md#reading-less-and-using-less-memory).
+`order_by` columns, which the index on the date holds. That made them
+[faster](pt-archiver-comparison.md#reading-less-and-using-less-memory) for spread-out rows with
+128 MB, and for four workers with 1 GB.
 
 ## Limits
 
@@ -114,9 +116,15 @@ These purges read whole rows. Since then, purges with `order_by` read only the k
 - `where` was a single range on the date column. Other conditions are checked row by row,
   so `order_by` also reads the rows in the range that fail them, again on every run.
 - Purges were measured for two of the four cases.
+- In the purges above, `order_by` always had the faster of
+  [two table layouts](pt-archiver-comparison.md#the-order-of-the-runs). A balanced repeat with
+  the current version, on a slower machine, led to the same conclusions. For old rows `order_by`
+  took 17.8 s, against 30.3 s for the default key walk. For 1% spread out it took 30.6 s, against
+  14.0 s.
 - No other traffic, replicas or uploads were involved.
 
 ## Running it again
 
-Start the **Benchmark** workflow by hand in GitHub Actions. It takes about 35 minutes of
-runner time and leaves the raw results as an artifact.
+Start the **Benchmark** workflow by hand in GitHub Actions. It takes about 50 minutes of
+runner time and leaves the raw results as an artifact. It now makes four runs of each purge,
+in an order that gives every strategy both table layouts.

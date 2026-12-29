@@ -142,9 +142,9 @@ const (
 // runOrder returns the order in which to run strategies that delete rows.
 //
 // Deleting rows and restoring them makes the table alternate between two
-// layouts, and a purge can take 5% longer on one of them. Two runs in a row get
-// one of each, whatever ran or was skipped before them. Every second pair runs
-// in the opposite order. With an even number of pairs, steady drift on the
+// layouts, and purges took up to 22% longer on one of them. Two runs in a row
+// get one of each, whatever ran or was skipped before them. Every second pair
+// runs in the opposite order. With an even number of pairs, steady drift on the
 // machine does not favour a strategy either.
 func runOrder[S any](strategies []S, pair int) []S {
 	var order []S
