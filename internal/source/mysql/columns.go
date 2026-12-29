@@ -1,0 +1,158 @@
+package mysql
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"strings"
+)
+
+// column is what the source needs to know about a column of the table to keep
+// its values exact.
+type column struct {
+	name string
+	// param stands for a value of the column in a condition.
+	param string
+	// charset is the character set of a text column, if text in it may not
+	// survive the conversion to Unicode. Otherwise it is empty.
+	charset string
+}
+
+// lossless lists the character sets in which every stored text has its own
+// Unicode text. Tables that use only these are read without any checks.
+var lossless = map[string]bool{
+	"utf8mb4": true, "utf8mb3": true, "utf8": true,
+	"ucs2": true, "utf16": true, "utf16le": true, "utf32": true,
+	"latin1": true, // the server maps all 256 bytes
+	"binary": true,
+}
+
+func newColumn(name, sqlType, collation string) (column, error) {
+	c := column{name: name, param: "?"}
+	if strings.HasPrefix(strings.ToLower(sqlType), "decimal") {
+		// Parameters are sent as text, and some servers compare text with a
+		// DECIMAL as floating point, so that neighbouring keys are equal. 65
+		// digits are the maximum, so with the column's scale every value fits.
+		var precision, scale int
+		if _, err := fmt.Sscanf(strings.ToLower(sqlType), "decimal(%d,%d)", &precision, &scale); err != nil {
+			return c, fmt.Errorf("column %q has unknown type %q", name, sqlType)
+		}
+		c.param = fmt.Sprintf("CAST(? AS DECIMAL(65,%d))", scale)
+	}
+	charset, _, _ := strings.Cut(collation, "_")
+	if charset != "" && !lossless[charset] {
+		c.charset = charset
+		// Convert the value and never the column, which would make different
+		// keys equal. With the column's own collation the index still works.
+		c.param = "CONVERT(? USING " + charset + ") COLLATE " + collation
+	}
+	return c, nil
+}
+
+// changed builds a condition that is true when the text in the column does not
+// survive the conversion to Unicode.
+//
+// A column that rows are walked by must convert back to the same bytes, because
+// its values are sent back to find the rows. For other columns it is enough
+// that no character is lost. The server replaces most of those by question
+// marks, so there are more of them after the conversion. In all character sets
+// that are checked, the byte 0x3F is always a question mark. A few codes become
+// U+FFFD instead, which is EF BF BD in UTF-8.
+//
+// If the server cannot tell, which it reports as NULL, the text counts as
+// changed.
+func (c column) changed(walked bool) string {
+	stored := "CAST(" + quote(c.name) + " AS BINARY)"
+	unicode := "CONVERT(" + quote(c.name) + " USING utf8mb4)"
+	utf8 := "CAST(" + unicode + " AS BINARY)"
+	differs := "CAST(CONVERT(" + unicode + " USING " + c.charset + ") AS BINARY) <> " + stored
+	if !walked {
+		// Doubling the marks counts them. Removing them would need '', which
+		// means NULL in some SQL modes of MariaDB.
+		marks := func(text string) string {
+			return "LENGTH(REPLACE(" + text + ", 0x3F, 0x3F3F)) - LENGTH(" + text + ")"
+		}
+		differs = marks(stored) + " <> " + marks(utf8)
+	}
+	return "COALESCE(" + differs + " OR LOCATE(0xEFBFBD, " + utf8 + ") > 0, " + quote(c.name) + " IS NOT NULL)"
+}
+
+// describe reads the columns of the table.
+func (s *Source) describe(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, "SHOW FULL COLUMNS FROM "+quote(s.cfg.Table))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	names, err := rows.Columns()
+	if err != nil {
+		return err
+	}
+	var name, sqlType string
+	var collation sql.NullString
+	dest := make([]any, len(names))
+	for i, n := range names {
+		switch n {
+		case "Field":
+			dest[i] = &name
+		case "Type":
+			dest[i] = &sqlType
+		case "Collation":
+			dest[i] = &collation
+		default:
+			dest[i] = new(sql.RawBytes)
+		}
+	}
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return err
+		}
+		c, err := newColumn(name, sqlType, collation.String)
+		if err != nil {
+			return err
+		}
+		s.columns = append(s.columns, c)
+		s.checked = s.checked || c.charset != ""
+	}
+	return rows.Err()
+}
+
+// param returns what stands for a value of the named column in a condition.
+func (s *Source) param(name string) string {
+	for _, c := range s.columns {
+		if strings.EqualFold(c.name, name) {
+			return c.param
+		}
+	}
+	return "?"
+}
+
+// fields completes the select list of a query. If the table needs checks, it
+// adds a last column for them, which query reads and removes. That holds the
+// index of a column whose text would be changed, or NULL. Set all unless the
+// list has only the columns that rows are walked by.
+func (s *Source) fields(list string, all bool) string {
+	if !s.checked {
+		return list
+	}
+	var cases string
+	for i, c := range s.columns {
+		walked := strings.EqualFold(c.name, s.cfg.Key) || strings.EqualFold(c.name, s.cfg.OrderBy)
+		if c.charset != "" && (walked || all) {
+			cases += fmt.Sprintf(" WHEN %s THEN %d", c.changed(walked), i)
+		}
+	}
+	if cases == "" {
+		return list + ", NULL"
+	}
+	return list + ", CASE" + cases + " END"
+}
+
+// checkText returns an error if the last column that fields added names one.
+func (s *Source) checkText(found sql.NullInt64) error {
+	if !found.Valid {
+		return nil
+	}
+	c := s.columns[found.Int64]
+	return fmt.Errorf("column %q: a value in character set %s does not convert to Unicode exactly, so the row cannot be archived safely", c.name, c.charset)
+}

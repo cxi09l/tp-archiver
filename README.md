@@ -52,6 +52,25 @@ Deletes repeat the `where` condition, so a row that no longer matches is kept. A
 that is edited between read and delete but still matches is deleted, and the archive
 holds the version that was read. Choose a `where` that selects rows nobody edits.
 
+**A job stops with an error at text that does not convert to Unicode exactly.** The error
+names the column, and the chunk with that row is not archived or deleted. This can happen
+in every mode, but only with older character sets such as `gbk`, `big5`, `cp932`, `euckr`,
+`cp1251` and `ascii`. A purge with `order_by` checks only the `key` and `order_by` columns,
+because it reads no others. The check made reading two to four times slower in a small test,
+by a few microseconds per row. The UTF-8 and UTF-16 character sets and `latin1` are not
+affected and are read without it.
+
+- Some stored codes have no Unicode character, and the server would return `?` or `�` for
+  them. Correct those rows, or leave them out with `where`. In the `key` or `order_by`
+  column they have to be corrected, because the job also reads positions in the table from
+  rows that `where` leaves out.
+- Some characters have two codes, for example `≒` in `cp932`. In the `key` or `order_by`
+  column only the code that the server converts back to is accepted, because the other one
+  could select a different row. In other columns both are archived as the same character,
+  and the archive does not show which code was stored.
+
+The column types are read when a job starts. Do not change the table's columns while it runs.
+
 Do not run the same job twice at the same time. The Helm chart prevents this.
 
 ### Options in the MySQL DSN

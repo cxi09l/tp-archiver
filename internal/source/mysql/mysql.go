@@ -60,6 +60,9 @@ type Source struct {
 	// windowEnd is the last key of the current scan window, or nil if the
 	// next read has to find a new one.
 	windowEnd any
+	columns   []column
+	// checked says that text in some columns has to be checked, see fields.
+	checked bool
 	// fits is how many rows like the last ones fit in MaxChunkBytes, or zero
 	// before the first read. All parts share it.
 	fits *atomic.Int64
@@ -91,6 +94,9 @@ func (s *Source) prepare(ctx context.Context) error {
 			return fmt.Errorf("replica: %w", err)
 		}
 	}
+	if err := s.describe(ctx); err != nil {
+		return err
+	}
 	if !s.cfg.Deletes {
 		return nil
 	}
@@ -100,7 +106,7 @@ func (s *Source) prepare(ctx context.Context) error {
 	}
 	if !remembersAutoIncrement(version) {
 		key := quote(s.cfg.Key)
-		last, err := s.query(ctx, "SELECT "+key+" FROM "+quote(s.cfg.Table)+" ORDER BY "+key+" DESC LIMIT 1", nil)
+		last, err := s.query(ctx, "SELECT "+s.fields(key, false)+" FROM "+quote(s.cfg.Table)+" ORDER BY "+key+" DESC LIMIT 1", nil)
 		if err != nil {
 			return err
 		}
@@ -167,8 +173,9 @@ func (s *Source) between(after, through any) (conds []string, args []any, err er
 		conds = append(conds, orderConds...)
 		args = append(args, pos[0], pos[0], pos[1])
 	}
-	add(after, key+" > ?", col+" >= ?", "("+col+" > ? OR "+key+" > ?)")
-	add(through, key+" <= ?", col+" <= ?", "("+col+" < ? OR "+key+" <= ?)")
+	k, c := s.param(s.cfg.Key), s.param(s.cfg.OrderBy)
+	add(after, key+" > "+k, col+" >= "+c, "("+col+" > "+c+" OR "+key+" > "+k+")")
+	add(through, key+" <= "+k, col+" <= "+c, "("+col+" < "+c+" OR "+key+" <= "+k+")")
 	return conds, args, err
 }
 
@@ -189,7 +196,7 @@ func (s *Source) selectQuery(cursor, through any, limit int) (string, []any, err
 		conds = append(conds, "("+s.cfg.Where+")")
 	}
 	if s.keepFrom != nil {
-		conds = append(conds, quote(s.cfg.Key)+" < ?")
+		conds = append(conds, quote(s.cfg.Key)+" < "+s.param(s.cfg.Key))
 		args = append(args, s.keepFrom)
 	}
 	walk, walkArgs, err := s.between(cursor, through)
@@ -197,9 +204,9 @@ func (s *Source) selectQuery(cursor, through any, limit int) (string, []any, err
 		return "", nil, err
 	}
 	conds, args = append(conds, walk...), append(args, walkArgs...)
-	cols := "*"
+	cols := s.fields("*", true)
 	if s.cfg.KeysOnly {
-		cols = s.order("")
+		cols = s.fields(s.order(""), false)
 	}
 	q := "SELECT " + cols + " FROM " + quote(s.cfg.Table)
 	if len(conds) > 0 {
@@ -209,8 +216,9 @@ func (s *Source) selectQuery(cursor, through any, limit int) (string, []any, err
 }
 
 func (s *Source) deleteQuery(n int) string {
+	param := s.param(s.cfg.Key)
 	q := "DELETE FROM " + quote(s.cfg.Table) + " WHERE " + quote(s.cfg.Key) +
-		" IN (?" + strings.Repeat(",?", n-1) + ")"
+		" IN (" + param + strings.Repeat(","+param, n-1) + ")"
 	if s.cfg.Where != "" {
 		q += " AND (" + s.cfg.Where + ")"
 	}
@@ -225,7 +233,7 @@ func (s *Source) seek(ctx context.Context, after, through any, n int) (any, erro
 	if err != nil {
 		return nil, err
 	}
-	q := "SELECT " + s.order("") + " FROM " + quote(s.cfg.Table)
+	q := "SELECT " + s.fields(s.order(""), false) + " FROM " + quote(s.cfg.Table)
 	if len(conds) > 0 {
 		q += " WHERE " + strings.Join(conds, " AND ")
 	}
@@ -334,7 +342,7 @@ func position(c *core.Chunk, name string) (int, error) {
 	return 0, fmt.Errorf("column %q not found", name)
 }
 
-// query reads a whole result.
+// query reads a whole result. The select list must come from fields.
 func (s *Source) query(ctx context.Context, q string, args []any) (*core.Chunk, error) {
 	chunk, _, err := s.queryUpTo(ctx, q, args, 0)
 	return chunk, err
@@ -355,6 +363,10 @@ func (s *Source) queryUpTo(ctx context.Context, q string, args []any, maxBytes i
 	if err != nil {
 		return nil, 0, err
 	}
+	var changed sql.NullInt64 // the column that fields added
+	if s.checked {
+		types = types[:len(types)-1]
+	}
 	chunk := &core.Chunk{Columns: make([]core.Column, len(types))}
 	cells, ptrs := make([]cell, len(types)), make([]any, len(types))
 	for i, t := range types {
@@ -363,9 +375,15 @@ func (s *Source) queryUpTo(ctx context.Context, q string, args []any, maxBytes i
 		cells[i].kind = kind
 		ptrs[i] = &cells[i]
 	}
+	if s.checked {
+		ptrs = append(ptrs, &changed)
+	}
 	size := 0
 	for rows.Next() {
 		if err := rows.Scan(ptrs...); err != nil {
+			return nil, 0, err
+		}
+		if err := s.checkText(changed); err != nil {
 			return nil, 0, err
 		}
 		vals := make([]any, len(types))
